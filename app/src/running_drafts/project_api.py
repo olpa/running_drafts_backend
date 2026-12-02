@@ -625,6 +625,21 @@ def rename_project(
     return _project_response(storage.rename_project(user_id, project_id, payload.title))
 
 
+@router.delete(
+    "/projects/{project_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    responses=NOT_FOUND_RESPONSES,
+)
+def delete_project(
+    project_id: UUID4,
+    user_id: AuthenticatedUser,
+    storage: Storage,
+) -> Response:
+    storage.delete_project(user_id, project_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.post(
     "/projects/{project_id}/sections",
     response_model=CreateSectionResponse,

@@ -36,7 +36,10 @@ from running_drafts.playback_resource import (
 )
 from running_drafts.storage_accounting import (
     StorageAccountingInvariant,
+    StorageAccountingInvariantViolation,
     calculate_storage_accounting_invariant,
+    project_stored_audio_bytes,
+    release_stored_audio_bytes,
 )
 from running_drafts.webm_playback import InvalidWebM, TrackMismatch
 
@@ -521,6 +524,22 @@ class ProjectStorage:
                 title=title,
                 created_at_ms=existing["created_at_ms"],
                 updated_at_ms=updated_at_ms,
+            )
+
+    def delete_project(self, owner_id: UUID, project_id: UUID) -> None:
+        with self._transaction() as connection:
+            self._assert_account_active(connection, owner_id)
+            try:
+                stored_bytes = project_stored_audio_bytes(connection, owner_id, project_id)
+            except LookupError as error:
+                raise ResourceNotFound from error
+            try:
+                release_stored_audio_bytes(connection, owner_id, stored_bytes)
+            except StorageAccountingInvariantViolation as error:
+                raise DatabaseUnavailable from error
+            connection.execute(
+                "DELETE FROM projects WHERE id = ? AND owner_id = ?",
+                (str(project_id), str(owner_id)),
             )
 
     def create_section(
