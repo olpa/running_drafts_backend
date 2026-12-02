@@ -186,6 +186,21 @@ Suffix ranges larger than the cap, multiple ranges, and unsatisfiable ranges are
 rejected. `MAX_ACCOUNT_CONCURRENT_PLAYBACK_RESPONSES` and
 `MAX_PROCESS_CONCURRENT_PLAYBACK_RESPONSES` independently bound active bodies.
 
+## Project deletion
+
+`DELETE /api/v1/projects/{project_id}` returns `204` after the Project, its
+Sections, Audio Assets, accepted frames, playback indexes, and creation keys
+are deleted and the Account's committed storage usage is released in a single
+transaction. Missing and foreign Projects, including a retry after a lost
+success response, return `404`. Deleted creation keys can be used again.
+
+Frame uploads, seals, and deletion are serialized by SQLite write transaction
+order. A download that established its read snapshot before deletion committed
+may finish. New requests for deleted resources return `404`.
+
+Deletion removes the live logical data. Backups and freed SQLite pages follow
+the normal backup and database maintenance lifecycle.
+
 ## Database space maintenance
 
 New databases use SQLite incremental auto-vacuum. Deleted pages remain reusable

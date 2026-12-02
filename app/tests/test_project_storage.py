@@ -967,12 +967,11 @@ def test_audio_download_and_deletion_follow_snapshot_order(tmp_path: Path) -> No
     downloader = storage(database_path, temporary_file_factory=paused_temporary_file)
     with ThreadPoolExecutor(max_workers=1) as executor:
         staging = executor.submit(downloader.stage_audio_download, owner_id, asset_id)
-        assert snapshot_established.wait(timeout=5)
-        with existing_connection(database_path, busy_timeout_ms=5_000) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute("DELETE FROM projects WHERE id = ?", (str(project.id),))
-            connection.commit()
-        allow_staging.set()
+        try:
+            assert snapshot_established.wait(timeout=5)
+            base.delete_project(owner_id, project.id)
+        finally:
+            allow_staging.set()
         staged = staging.result(timeout=5)
 
     try:
@@ -981,6 +980,9 @@ def test_audio_download_and_deletion_follow_snapshot_order(tmp_path: Path) -> No
         staged.stream.close()
     with pytest.raises(ResourceNotFound):
         base.stage_audio_download(owner_id, asset_id)
+    accounting = base.storage_accounting_invariant(owner_id)
+    assert accounting.is_consistent
+    assert accounting.account_stored_bytes == 0
 
 
 def test_audio_download_returns_not_found_when_deletion_commits_first(
@@ -996,32 +998,21 @@ def test_audio_download_returns_not_found_when_deletion_commits_first(
         uuid4(),
         "audio/webm;codecs=opus",
     ).value.audio_asset_id
-    store.complete_audio_asset(owner_id, asset_id, 0)
-    deletion_has_transaction = Event()
-    download_is_waiting = Event()
-    allow_deletion_commit = Event()
-    deletion_committed = Event()
+    store.accept_audio_frame(
+        owner_id,
+        asset_id,
+        sequence=0,
+        start_ms=0,
+        end_ms=1_000,
+        media_type="audio/webm;codecs=opus",
+        payload=FRAME_ZERO,
+    )
+    store.complete_audio_asset(owner_id, asset_id, 1)
+    store.delete_project(owner_id, project.id)
 
-    def delete_project() -> None:
-        with existing_connection(database_path, busy_timeout_ms=5_000) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute("DELETE FROM projects WHERE id = ?", (str(project.id),))
-            deletion_has_transaction.set()
-            assert allow_deletion_commit.wait(timeout=5)
-            connection.commit()
-        deletion_committed.set()
+    def unexpected_temporary_file():
+        pytest.fail("Deletion committed first, so no download may be staged")
 
-    def download_after_commit():
-        assert deletion_has_transaction.wait(timeout=5)
-        download_is_waiting.set()
-        assert deletion_committed.wait(timeout=5)
-        return store.stage_audio_download(owner_id, asset_id)
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        deleting = executor.submit(delete_project)
-        downloading = executor.submit(download_after_commit)
-        assert download_is_waiting.wait(timeout=5)
-        allow_deletion_commit.set()
-        deleting.result(timeout=5)
-        with pytest.raises(ResourceNotFound):
-            downloading.result(timeout=5)
+    downloader = storage(database_path, temporary_file_factory=unexpected_temporary_file)
+    with pytest.raises(ResourceNotFound):
+        downloader.stage_audio_download(owner_id, asset_id)
