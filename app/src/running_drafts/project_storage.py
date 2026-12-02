@@ -156,6 +156,12 @@ class ProjectSummary:
 
 
 @dataclass(frozen=True)
+class ProjectListItem:
+    project: ProjectSummary
+    observed_duration_ms: int
+
+
+@dataclass(frozen=True)
 class AudioAssetSummary:
     id: UUID
     media_type: str
@@ -397,19 +403,28 @@ class ProjectStorage:
                 created=True,
             )
 
-    def list_projects(self, owner_id: UUID) -> tuple[ProjectSummary, ...]:
+    def list_projects(self, owner_id: UUID) -> tuple[ProjectListItem, ...]:
         with self._connection() as connection:
             self._assert_account_active(connection, owner_id)
             rows = connection.execute(
                 """
-                SELECT id, title, created_at_ms, updated_at_ms
+                SELECT projects.id, projects.title,
+                       projects.created_at_ms, projects.updated_at_ms,
+                       COALESCE(SUM(audio_assets.observed_duration_ms), 0)
+                           AS observed_duration_ms
                 FROM projects
-                WHERE owner_id = ?
-                ORDER BY updated_at_ms DESC, id
+                LEFT JOIN sections ON sections.project_id = projects.id
+                LEFT JOIN audio_assets ON audio_assets.section_id = sections.id
+                WHERE projects.owner_id = ?
+                GROUP BY projects.id
+                ORDER BY projects.updated_at_ms DESC, projects.id
                 """,
                 (str(owner_id),),
             ).fetchall()
-        return tuple(_project_summary(row) for row in rows)
+        return tuple(
+            ProjectListItem(_project_summary(row), row["observed_duration_ms"])
+            for row in rows
+        )
 
     def get_project(self, owner_id: UUID, project_id: UUID) -> ProjectDetail:
         with self._connection() as connection:

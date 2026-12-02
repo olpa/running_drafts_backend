@@ -232,6 +232,49 @@ def test_project_normalization_idempotency_rename_and_stable_list_order(
     assert [item["id"] for item in listed.json()["projects"]] == expected_tied_ids
 
 
+def test_project_list_observed_duration_survives_restart(database_path: Path) -> None:
+    settings = settings_for(database_path)
+    with TestClient(create_app(settings)) as client:
+        empty = create_project(client, title="Empty")
+        zero_frame = create_project(client, title="No accepted audio")
+        _, created = create_section(client, zero_frame["id"])
+        assert created.status_code == 201
+        mixed = create_project(client, title="Mixed")
+        open_asset, created = create_section(client, mixed["id"])
+        assert created.status_code == 201
+        sealed_asset, created = create_section(client, mixed["id"])
+        assert created.status_code == 201
+        assert upload_frame(client, open_asset["audioAssetId"], 0).status_code == 200
+        assert upload_frame(
+            client, sealed_asset["audioAssetId"], 0, end_ms=1700
+        ).status_code == 200
+        assert client.post(
+            f"/api/v1/audio-assets/{sealed_asset['audioAssetId']}/interrupt",
+            headers=auth(),
+        ).status_code == 200
+        other = create_project(client, username="Bob")
+        other_asset, created = create_section(client, other["id"], username="Bob")
+        assert created.status_code == 201
+        assert upload_frame(
+            client, other_asset["audioAssetId"], 0, end_ms=3100, username="Bob"
+        ).status_code == 200
+
+    with TestClient(create_app(settings)) as client:
+        listed = client.get("/api/v1/projects", headers=auth())
+        other_list = client.get("/api/v1/projects", headers=auth("Bob"))
+
+    assert listed.status_code == other_list.status_code == 200
+    assert {item["id"]: item["observedDurationMs"] for item in listed.json()["projects"]} == {
+        empty["id"]: 0,
+        zero_frame["id"]: 0,
+        mixed["id"]: 2700,
+    }
+    assert other_list.json()["projects"][0]["observedDurationMs"] == 3100
+    assert set(listed.json()["projects"][0]) == {
+        "id", "title", "createdAt", "updatedAt", "observedDurationMs",
+    }
+
+
 @pytest.mark.parametrize(
     "title",
     ["   ", "inside\u0000control", "x" * 201],
@@ -1527,6 +1570,16 @@ def test_openapi_declares_routes_security_locations_and_problem_details(
         "/api/v1/audio-assets/{audio_asset_id}/playback/snapshots/{frame_count}",
         "/api/v1/me/usage",
     } <= paths.keys()
+    list_operation = paths["/api/v1/projects"]["get"]
+    assert list_operation["security"] == [{"ApplicationSession": []}]
+    list_item_schema = schema["components"]["schemas"]["ProjectListItemResponse"]
+    duration = list_item_schema["properties"]["observedDurationMs"]
+    assert duration["type"] == "integer"
+    assert duration["minimum"] == 0
+    assert "observedDurationMs" in list_item_schema["required"]
+    assert "observedDurationMs" not in schema["components"]["schemas"][
+        "ProjectSummaryResponse"
+    ]["properties"]
     create_operation = paths["/api/v1/projects"]["post"]
     assert create_operation["security"] == [{"ApplicationSession": []}]
     assert "Location" in create_operation["responses"]["201"]["headers"]
