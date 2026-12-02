@@ -185,8 +185,19 @@ class ProjectDetailResponse(ProjectSummaryResponse):
     document: DocumentResponse
 
 
+class ProjectListItemResponse(ProjectSummaryResponse):
+    observed_duration_ms: int = Field(
+        ge=0,
+        description=(
+            "Total observed duration in milliseconds across accepted audio in "
+            "the Project, including unfinished Audio Assets. Zero when no audio "
+            "has been accepted. This display metadata does not verify decoded audio."
+        ),
+    )
+
+
 class ProjectListResponse(CamelCaseResponse):
-    projects: list[ProjectSummaryResponse]
+    projects: list[ProjectListItemResponse]
 
 
 class CreateSectionResponse(CamelCaseResponse):
@@ -577,7 +588,13 @@ def create_project(
 )
 def list_projects(user_id: AuthenticatedUser, storage: Storage) -> ProjectListResponse:
     return ProjectListResponse(
-        projects=[_project_response(project) for project in storage.list_projects(user_id)]
+        projects=[
+            ProjectListItemResponse(
+                **_project_response(item.project).model_dump(),
+                observed_duration_ms=item.observed_duration_ms,
+            )
+            for item in storage.list_projects(user_id)
+        ]
     )
 
 
@@ -606,6 +623,21 @@ def rename_project(
     storage: Storage,
 ) -> ProjectSummaryResponse:
     return _project_response(storage.rename_project(user_id, project_id, payload.title))
+
+
+@router.delete(
+    "/projects/{project_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    responses=NOT_FOUND_RESPONSES,
+)
+def delete_project(
+    project_id: UUID4,
+    user_id: AuthenticatedUser,
+    storage: Storage,
+) -> Response:
+    storage.delete_project(user_id, project_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(

@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+from running_drafts import project_storage as storage_module
 from running_drafts.api import create_app
 from running_drafts.application_sessions import replace_application_session
 from running_drafts.oauth import ProviderClaims
@@ -230,6 +231,228 @@ def test_project_normalization_idempotency_rename_and_stable_list_order(
     assert replay_after_rename.json() == renamed.json()
     expected_tied_ids = sorted([created.json()["id"], tied["id"]])
     assert [item["id"] for item in listed.json()["projects"]] == expected_tied_ids
+
+
+def test_project_list_observed_duration_survives_restart(database_path: Path) -> None:
+    settings = settings_for(database_path)
+    with TestClient(create_app(settings)) as client:
+        empty = create_project(client, title="Empty")
+        zero_frame = create_project(client, title="No accepted audio")
+        _, created = create_section(client, zero_frame["id"])
+        assert created.status_code == 201
+        mixed = create_project(client, title="Mixed")
+        open_asset, created = create_section(client, mixed["id"])
+        assert created.status_code == 201
+        sealed_asset, created = create_section(client, mixed["id"])
+        assert created.status_code == 201
+        assert upload_frame(client, open_asset["audioAssetId"], 0).status_code == 200
+        assert upload_frame(
+            client, sealed_asset["audioAssetId"], 0, end_ms=1700
+        ).status_code == 200
+        assert client.post(
+            f"/api/v1/audio-assets/{sealed_asset['audioAssetId']}/interrupt",
+            headers=auth(),
+        ).status_code == 200
+        other = create_project(client, username="Bob")
+        other_asset, created = create_section(client, other["id"], username="Bob")
+        assert created.status_code == 201
+        assert upload_frame(
+            client, other_asset["audioAssetId"], 0, end_ms=3100, username="Bob"
+        ).status_code == 200
+
+    with TestClient(create_app(settings)) as client:
+        listed = client.get("/api/v1/projects", headers=auth())
+        other_list = client.get("/api/v1/projects", headers=auth("Bob"))
+
+    assert listed.status_code == other_list.status_code == 200
+    assert {item["id"]: item["observedDurationMs"] for item in listed.json()["projects"]} == {
+        empty["id"]: 0,
+        zero_frame["id"]: 0,
+        mixed["id"]: 2700,
+    }
+    assert other_list.json()["projects"][0]["observedDurationMs"] == 3100
+    assert set(listed.json()["projects"][0]) == {
+        "id", "title", "createdAt", "updatedAt", "observedDurationMs",
+    }
+
+
+def test_project_deletion_cascades_and_releases_usage_across_restart(
+    database_path: Path,
+) -> None:
+    settings = settings_for(database_path)
+    storage = ProjectStorage(database_path, busy_timeout_ms=100)
+    owner_id = user_id(database_path, "Alice")
+    other_id = user_id(database_path, "Bob")
+    project_key, section_key = uuid4(), uuid4()
+    with TestClient(create_app(settings)) as client:
+        project = create_project(client, key=project_key)
+        kept = create_project(client, title="Kept")
+        foreign = create_project(client, username="Bob")
+        asset_ids = []
+        for project_id, key, username in (
+            (project["id"], section_key, "Alice"),
+            (project["id"], uuid4(), "Alice"),
+            (kept["id"], uuid4(), "Alice"),
+            (foreign["id"], uuid4(), "Bob"),
+        ):
+            section, created = create_section(client, project_id, key=key, username=username)
+            assert created.status_code == 201
+            asset_id = section["audioAssetId"]
+            assert upload_frame(client, asset_id, 0, username=username).status_code == 200
+            asset_ids.append(asset_id)
+        deleted_assets = asset_ids[:2]
+        project_path = f"/api/v1/projects/{project['id']}"
+        asset_path = f"/api/v1/audio-assets/{deleted_assets[0]}"
+        completed = client.post(
+            f"{asset_path}/complete", json={"frameCount": 1}, headers=auth()
+        )
+        assert completed.status_code == 200
+        assert client.get(f"{asset_path}/download", headers=auth()).content == (
+            DEFAULT_FRAME_PAYLOADS[0]
+        )
+        with sqlite3.connect(database_path) as connection:
+            assert connection.execute(
+                "SELECT COUNT(*) FROM playback_packets WHERE audio_asset_id = ?",
+                (deleted_assets[0],),
+            ).fetchone()[0] > 0
+        frame_bytes = len(DEFAULT_FRAME_PAYLOADS[0])
+        assert storage.storage_accounting_invariant(owner_id).account_stored_bytes == (
+            3 * frame_bytes
+        )
+        assert client.delete(project_path).status_code == 401
+        unowned = client.delete(project_path, headers=auth("Bob"))
+        assert unowned.status_code == 404
+        assert client.get(project_path, headers=auth()).status_code == 200
+        deleted = client.delete(project_path, headers=auth())
+        assert deleted.status_code == 204
+        assert not deleted.content
+
+    with TestClient(create_app(settings)) as restarted:
+        missing = restarted.delete(project_path, headers=auth())
+        assert missing.status_code == 404
+        assert missing.headers["content-type"] == "application/problem+json"
+        assert missing.json() == unowned.json()
+        responses = [
+            restarted.get(project_path, headers=auth()),
+            restarted.patch(project_path, json={"title": "Gone"}, headers=auth()),
+            create_section(restarted, project["id"], key=section_key)[1],
+            restarted.get(asset_path, headers=auth()),
+            upload_frame(restarted, deleted_assets[0], 0),
+            upload_frame(restarted, deleted_assets[1], 0),
+            restarted.post(f"{asset_path}/complete", json={"frameCount": 1}, headers=auth()),
+            restarted.post(f"{asset_path}/interrupt", headers=auth()),
+            restarted.post(
+                f"{asset_path}/confirm-ended", json={"frameCount": 1}, headers=auth()
+            ),
+            restarted.get(f"{asset_path}/download", headers=auth()),
+            restarted.get(f"{asset_path}/playback/latest", headers=auth()),
+            restarted.get(f"{asset_path}/playback/snapshots/1", headers=auth()),
+        ]
+        for response in responses:
+            assert response.status_code == 404
+            assert response.json() == missing.json()
+        listed = restarted.get("/api/v1/projects", headers=auth())
+        assert [item["id"] for item in listed.json()["projects"]] == [kept["id"]]
+        for account_id in (owner_id, other_id):
+            accounting = storage.storage_accounting_invariant(account_id)
+            assert accounting.is_consistent
+            assert accounting.account_stored_bytes == frame_bytes
+        usage = restarted.get("/api/v1/me/usage", headers=auth())
+        assert usage.status_code == 200
+        assert usage.json()["audioStorage"]["usedBytes"] == frame_bytes
+        with sqlite3.connect(database_path) as connection:
+            assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert connection.execute(
+                "SELECT COUNT(*) FROM sections WHERE project_id = ?", (project["id"],)
+            ).fetchone()[0] == 0
+            assert connection.execute(
+                "SELECT COUNT(*) FROM audio_assets WHERE id IN (?, ?)", deleted_assets
+            ).fetchone()[0] == 0
+            for table in ("transport_frames", "playback_clusters", "playback_packets"):
+                assert connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE audio_asset_id IN (?, ?)",
+                    deleted_assets,
+                ).fetchone()[0] == 0
+        recreated = create_project(restarted, key=project_key, title="New project")
+        assert recreated["id"] != project["id"]
+        new_section, created = create_section(restarted, recreated["id"], key=section_key)
+        assert created.status_code == 201
+        assert new_section["audioAssetId"] not in deleted_assets
+
+
+@pytest.mark.parametrize("operation", ["upload", "seal"])
+@pytest.mark.parametrize("delete_first", [False, True])
+def test_project_deletion_and_audio_writes_follow_transaction_order(
+    database_path: Path,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    delete_first: bool,
+) -> None:
+    project = create_project(client)
+    section, created = create_section(client, project["id"])
+    assert created.status_code == 201
+    asset_id = section["audioAssetId"]
+    if operation == "seal":
+        assert upload_frame(client, asset_id, 0).status_code == 200
+
+    first_has_transaction = Event()
+    allow_first_commit = Event()
+    second_started = Event()
+
+    def pause_transaction() -> None:
+        first_has_transaction.set()
+        assert allow_first_commit.wait(timeout=5)
+
+    def gated_clock() -> int:
+        pause_transaction()
+        return 2_000
+
+    def change_audio():
+        if operation == "upload":
+            return upload_frame(client, asset_id, 0)
+        return client.post(f"/api/v1/audio-assets/{asset_id}/interrupt", headers=auth())
+
+    def delete_project():
+        return client.delete(f"/api/v1/projects/{project['id']}", headers=auth())
+
+    release = storage_module.release_stored_audio_bytes
+
+    def gated_release(connection, account_id, stored_bytes):
+        release(connection, account_id, stored_bytes)
+        pause_transaction()
+
+    if delete_first:
+        monkeypatch.setattr(storage_module, "release_stored_audio_bytes", gated_release)
+        store = ProjectStorage(database_path, busy_timeout_ms=5_000)
+        first, second = delete_project, change_audio
+    else:
+        store = ProjectStorage(database_path, busy_timeout_ms=5_000, clock_ms=gated_clock)
+        first, second = change_audio, delete_project
+    client.app.dependency_overrides[project_storage] = lambda: store
+
+    def run_second():
+        second_started.set()
+        return second()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_response = executor.submit(first)
+        try:
+            assert first_has_transaction.wait(timeout=5)
+            second_response = executor.submit(run_second)
+            assert second_started.wait(timeout=5)
+        finally:
+            allow_first_commit.set()
+        responses = (first_response.result(timeout=5), second_response.result(timeout=5))
+
+    if delete_first:
+        assert [response.status_code for response in responses] == [204, 404]
+        assert responses[1].json()["code"] == "resource_not_found"
+    else:
+        assert [response.status_code for response in responses] == [200, 204]
+    accounting = store.storage_accounting_invariant(user_id(database_path, "Alice"))
+    assert accounting.is_consistent
+    assert accounting.account_stored_bytes == 0
 
 
 @pytest.mark.parametrize(
@@ -1527,6 +1750,20 @@ def test_openapi_declares_routes_security_locations_and_problem_details(
         "/api/v1/audio-assets/{audio_asset_id}/playback/snapshots/{frame_count}",
         "/api/v1/me/usage",
     } <= paths.keys()
+    list_operation = paths["/api/v1/projects"]["get"]
+    assert list_operation["security"] == [{"ApplicationSession": []}]
+    list_item_schema = schema["components"]["schemas"]["ProjectListItemResponse"]
+    duration = list_item_schema["properties"]["observedDurationMs"]
+    assert duration["type"] == "integer"
+    assert duration["minimum"] == 0
+    assert "observedDurationMs" in list_item_schema["required"]
+    assert "observedDurationMs" not in schema["components"]["schemas"][
+        "ProjectSummaryResponse"
+    ]["properties"]
+    delete_operation = paths["/api/v1/projects/{project_id}"]["delete"]
+    assert delete_operation["security"] == [{"ApplicationSession": []}]
+    assert "content" not in delete_operation["responses"]["204"]
+    assert "application/problem+json" in delete_operation["responses"]["404"]["content"]
     create_operation = paths["/api/v1/projects"]["post"]
     assert create_operation["security"] == [{"ApplicationSession": []}]
     assert "Location" in create_operation["responses"]["201"]["headers"]
