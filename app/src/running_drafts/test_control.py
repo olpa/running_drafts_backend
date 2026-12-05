@@ -25,6 +25,7 @@ from running_drafts.models import CamelCaseResponse
 from running_drafts.problems import ProblemException
 from running_drafts.session_cookie import set_session_cookie
 from running_drafts.settings import Settings
+from running_drafts.terms_acceptance import record_terms_acceptance
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ CONTROL_PREFIX = "/api/v1/test-control"
 CONTROL_HEADER = "X-Test-Control"
 DERIVATION = "hmac-sha256"
 DERIVATION_CONTEXT = "running-drafts:test-control:v1:"
+FIXTURE_TERMS_DATE = "2000-01-01"
 FIXTURE_ACCOUNT_ID = UUID("4316a559-d21f-5ee7-8a0a-9d09039f79ba")
 FIXTURE_PROVIDER = "fixture"
 FIXTURE_ISSUER = "urn:running-drafts:test-control"
@@ -240,6 +242,17 @@ def create_fixture(settings: Settings) -> IssuedApplicationSession:
                             created_at_ms,
                             str(FIXTURE_ACCOUNT_ID),
                         ),
+                    )
+                accepted_date = connection.execute(
+                    "SELECT accepted_terms_date FROM users WHERE id = ?",
+                    (str(FIXTURE_ACCOUNT_ID),),
+                ).fetchone()[0]
+                if accepted_date is None:
+                    record_terms_acceptance(
+                        connection,
+                        FIXTURE_ACCOUNT_ID,
+                        terms_date=FIXTURE_TERMS_DATE,
+                        accepted_at_ms=created_at_ms,
                     )
                 issued = insert_application_session(
                     connection,

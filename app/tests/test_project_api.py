@@ -86,6 +86,15 @@ def database_path(tmp_path: Path) -> Path:
                 subject=username.lower(),
             ),
         )
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                """
+                UPDATE users
+                SET accepted_terms_date = '2000-01-01', terms_accepted_at_ms = created_at_ms
+                WHERE id = ?
+                """,
+                (str(identity.account_id),),
+            )
         AUTH_TOKENS[username] = replace_application_session(
             settings,
             identity.account_id,
@@ -1921,3 +1930,53 @@ def test_failed_frame_transaction_is_not_acknowledged_and_can_be_retried(
     asset = detail.json()["document"]["sections"][0]["audioAsset"]
     assert asset["frameCount"] == 1
     assert asset["storedBytes"] == len(DEFAULT_FRAME_PAYLOADS[0])
+
+
+def test_account_without_terms_can_read_existing_audio_but_cannot_change_it(
+    client: TestClient, database_path: Path
+) -> None:
+    project_id = create_project(client)["id"]
+    section, _response = create_section(client, project_id)
+    asset_id = section["audioAssetId"]
+    assert upload_frame(client, asset_id, 0).status_code == 200
+    sealed = client.post(
+        f"/api/v1/audio-assets/{asset_id}/confirm-ended",
+        json={"frameCount": 1},
+        headers=auth(),
+    )
+    assert sealed.status_code == 200
+    account_id = str(user_id(database_path, "Alice"))
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            """
+            UPDATE users SET accepted_terms_date = NULL, terms_accepted_at_ms = NULL
+            WHERE id = ?
+            """,
+            (account_id,),
+        )
+        connection.execute(
+            "UPDATE application_sessions SET accepted_terms_date = NULL WHERE account_id = ?",
+            (account_id,),
+        )
+
+    project_path = f"/api/v1/projects/{project_id}"
+    asset_path = f"/api/v1/audio-assets/{asset_id}"
+    assert client.get(project_path, headers=auth()).status_code == 200
+    latest = client.get(f"{asset_path}/playback/latest", headers=auth(), follow_redirects=False)
+    assert latest.status_code == 307
+    playback = client.get(latest.headers["location"], headers=auth())
+    assert playback.status_code == 200
+    download = client.get(f"{asset_path}/download", headers=auth())
+    assert download.status_code == 200
+    assert download.content == DEFAULT_FRAME_PAYLOADS[0]
+
+    for response in (
+        client.patch(project_path, json={"title": "Changed"}, headers=auth()),
+        client.delete(project_path, headers=auth()),
+        upload_frame(client, asset_id, 1, start_ms=1_000, end_ms=2_000),
+        client.post(f"{asset_path}/complete", json={"frameCount": 1}, headers=auth()),
+        client.post(f"{asset_path}/interrupt", headers=auth()),
+        client.post(f"{asset_path}/confirm-ended", json={"frameCount": 1}, headers=auth()),
+    ):
+        assert response.status_code == 403
+        assert response.json()["code"] == "terms_acceptance_required"

@@ -3,10 +3,10 @@ import sqlite3
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Request, Security
+from fastapi import Depends, Request, Security
 from fastapi.security import APIKeyCookie
 
-from running_drafts.application_sessions import resolve_application_session
+from running_drafts.application_sessions import ApplicationSession, resolve_application_session
 from running_drafts.database import DatabaseConfigurationError, existing_connection
 from running_drafts.problems import ProblemException
 from running_drafts.project_storage import AccountSuspended
@@ -31,14 +31,14 @@ def _authentication_required(challenge: str) -> ProblemException:
     )
 
 
-def authenticated_user_id(
+def authenticated_session(
     request: Request,
     session_token: Annotated[str | None, Security(session_cookie_scheme)],
-) -> UUID:
+) -> ApplicationSession:
     settings: Settings = request.app.state.settings
     try:
         session = resolve_application_session(settings, session_token)
-    except (DatabaseConfigurationError, OSError, sqlite3.Error):
+    except DatabaseConfigurationError, OSError, sqlite3.Error:
         logger.exception("application session lookup failed")
         session = None
     if session is None:
@@ -52,9 +52,28 @@ def authenticated_user_id(
                 "SELECT suspended_at_ms FROM users WHERE id = ?",
                 (str(session.account_id),),
             ).fetchone()
-    except (DatabaseConfigurationError, OSError, sqlite3.Error):
+    except DatabaseConfigurationError, OSError, sqlite3.Error:
         logger.exception("account status lookup failed")
         raise _authentication_required("Session") from None
     if row is not None and row[0] is not None:
         raise AccountSuspended
+    return session
+
+
+def authenticated_user_id(
+    session: Annotated[ApplicationSession, Depends(authenticated_session)],
+) -> UUID:
+    return session.account_id
+
+
+def terms_accepted_user_id(
+    session: Annotated[ApplicationSession, Depends(authenticated_session)],
+) -> UUID:
+    if session.accepted_terms_date is None:
+        raise ProblemException(
+            status=403,
+            title="Terms acceptance required",
+            detail="Accept the Terms of Service from your Account profile to make changes.",
+            code="terms_acceptance_required",
+        )
     return session.account_id

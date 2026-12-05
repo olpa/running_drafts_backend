@@ -1,3 +1,4 @@
+from datetime import date
 from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -46,6 +47,7 @@ class Settings(DatabaseSettings):
         validation_alias="GOOGLE_CLIENT_SECRET",
     )
     google_redirect_uri: str | None = Field(default=None, validation_alias="GOOGLE_REDIRECT_URI")
+    terms_date: date | None = Field(default=None, validation_alias="TERMS_DATE")
     session_cookie_secure: bool = Field(default=True, validation_alias="SESSION_COOKIE_SECURE")
     server_host: str = Field(default="0.0.0.0", validation_alias="SERVER_HOST")
     server_port: int = Field(default=8000, ge=1, le=65_535, validation_alias="SERVER_PORT")
@@ -109,6 +111,7 @@ class Settings(DatabaseSettings):
         "google_client_id",
         "google_client_secret",
         "google_redirect_uri",
+        "terms_date",
         "test_control_bootstrap_credential",
         "test_control_derivation_key",
         mode="before",
@@ -118,6 +121,15 @@ class Settings(DatabaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("terms_date", mode="before")
+    @classmethod
+    def validate_terms_date(cls, value: object) -> object:
+        if value is None or type(value) is date:
+            return value
+        if isinstance(value, str) and date.fromisoformat(value).isoformat() == value:
+            return value
+        raise ValueError("TERMS_DATE must use YYYY-MM-DD")
 
     @field_validator("public_editor_url", "google_redirect_uri")
     @classmethod

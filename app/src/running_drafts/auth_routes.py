@@ -1,21 +1,25 @@
 import logging
 import re
 import secrets
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse, Response
+from pydantic import StrictBool, field_validator
 
+from running_drafts import clock
 from running_drafts.application_sessions import (
+    ApplicationSession,
     end_application_session,
-    replace_application_session,
     resolve_application_session,
+    rotate_application_session,
 )
-from running_drafts.auth import SESSION_COOKIE_NAME, authenticated_user_id
-from running_drafts.models import CamelCaseResponse
+from running_drafts.auth import SESSION_COOKIE_NAME, authenticated_session
+from running_drafts.database import existing_connection
+from running_drafts.models import CamelCaseRequest, CamelCaseResponse
 from running_drafts.oauth import (
     OIDCCancelled,
     OIDCInvalidResponse,
@@ -23,7 +27,7 @@ from running_drafts.oauth import (
     ProviderRegistry,
     pkce_challenge,
 )
-from running_drafts.oauth_identities import get_account_identity, resolve_or_provision_identity
+from running_drafts.oauth_identities import get_account_identity, provision_identity
 from running_drafts.oauth_transactions import (
     LOGIN_ATTEMPT_LIFETIME_MS,
     consume_login_attempt,
@@ -35,6 +39,7 @@ from running_drafts.project_api import COMMON_RESPONSES, enforce_request_limit
 from running_drafts.project_storage import AccountSuspended
 from running_drafts.session_cookie import clear_session_cookie, set_session_cookie
 from running_drafts.settings import Settings
+from running_drafts.terms_acceptance import record_terms_acceptance
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -65,11 +70,28 @@ class ProfileSummary(CamelCaseResponse):
     locale: str | None
 
 
+class TermsAcceptanceResponse(CamelCaseResponse):
+    terms_date: date
+    accepted_at: datetime
+
+
+class AcceptTermsRequest(CamelCaseRequest):
+    accepted_terms: StrictBool
+
+    @field_validator("accepted_terms")
+    @classmethod
+    def require_explicit_acceptance(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("acceptedTerms must be true")
+        return value
+
+
 class CurrentSessionResponse(CamelCaseResponse):
     account: AccountSummary
     provider: ProviderSummary
     profile: ProfileSummary
     session_expires_at: datetime
+    terms_acceptance: TermsAcceptanceResponse | None
 
 
 def _settings(request: Request) -> Settings:
@@ -191,6 +213,7 @@ async def oidc_login(
     provider: str,
     request: Request,
     return_to: str | None = Query(default=None),
+    accepted_terms: bool = Query(default=False, alias="acceptedTerms"),
 ) -> RedirectResponse:
     settings = _settings(request)
     adapter = _providers(request).get(provider)
@@ -208,7 +231,12 @@ async def oidc_login(
             detail="Log out before signing in with another account.",
             code="already_authenticated",
         )
-    attempt = create_login_attempt(settings, provider, _safe_return_path(return_to))
+    attempt = create_login_attempt(
+        settings,
+        provider,
+        _safe_return_path(return_to),
+        accepted_terms=provider == "google" and accepted_terms,
+    )
     try:
         location = await adapter.authorization_url(
             state=attempt.state,
@@ -318,8 +346,32 @@ async def oidc_callback(provider: str, request: Request) -> Response:
         )
         response = _unexpected_error_redirect(settings, attempt.return_to, reference_id)
     else:
+        stage = "identity_provisioning"
         try:
-            identity = resolve_or_provision_identity(settings, claims)
+            with existing_connection(
+                settings.database_path,
+                busy_timeout_ms=settings.database_busy_timeout_ms,
+            ) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                login_at_ms = clock.utc_milliseconds()
+                account_id, created = provision_identity(
+                    connection, claims, login_at_ms=login_at_ms
+                )
+                if created and attempt.accepted_terms and settings.terms_date is not None:
+                    record_terms_acceptance(
+                        connection,
+                        account_id,
+                        terms_date=settings.terms_date.isoformat(),
+                        accepted_at_ms=login_at_ms,
+                    )
+                stage = "session_establishment"
+                issued = rotate_application_session(
+                    connection,
+                    account_id,
+                    request.cookies.get(SESSION_COOKIE_NAME),
+                    created_at_ms=login_at_ms,
+                )
+                connection.commit()
         except AccountSuspended:
             response = problem_response(
                 status=403,
@@ -331,37 +383,18 @@ async def oidc_callback(provider: str, request: Request) -> Response:
             reference_id = str(uuid4())
             _log_unexpected_authentication_failure(
                 provider,
-                "identity_provisioning",
+                stage,
                 reference_id,
             )
             response = _unexpected_error_redirect(settings, attempt.return_to, reference_id)
         else:
-            try:
-                issued = replace_application_session(
-                    settings,
-                    identity.account_id,
-                    request.cookies.get(SESSION_COOKIE_NAME),
-                )
-            except Exception:
-                reference_id = str(uuid4())
-                _log_unexpected_authentication_failure(
-                    provider,
-                    "session_establishment",
-                    reference_id,
-                )
-                response = _unexpected_error_redirect(settings, attempt.return_to, reference_id)
-            else:
-                expires = datetime.fromtimestamp(issued.expires_at_ms / 1_000, tz=UTC)
-                response = RedirectResponse(
-                    _editor_redirect(settings, attempt.return_to),
-                    status_code=303,
-                )
-                set_session_cookie(response, settings, issued.token, expires)
-                logger.info(
-                    "OIDC login completed provider=%s account_id=%s",
-                    provider,
-                    identity.account_id,
-                )
+            expires = datetime.fromtimestamp(issued.expires_at_ms / 1_000, tz=UTC)
+            response = RedirectResponse(
+                _editor_redirect(settings, attempt.return_to),
+                status_code=303,
+            )
+            set_session_cookie(response, settings, issued.token, expires)
+            logger.info("OIDC login completed provider=%s account_id=%s", provider, account_id)
     _clear_state_cookie(response, settings)
     return response
 
@@ -383,19 +416,24 @@ def logout(request: Request) -> Response:
 )
 def current_session(
     request: Request,
-    account_id: Annotated[UUID, Depends(authenticated_user_id)],
+    session: Annotated[ApplicationSession, Depends(authenticated_session)],
 ) -> CurrentSessionResponse:
     settings = _settings(request)
-    session = resolve_application_session(settings, request.cookies.get(SESSION_COOKIE_NAME))
-    if session is None or session.account_id != account_id:
-        raise ProblemException(
-            status=401,
-            title="Authentication required",
-            detail="Valid credentials are required.",
-            code="authentication_required",
-            headers={"WWW-Authenticate": "Session"},
-        )
+    account_id = session.account_id
     identity = get_account_identity(settings, account_id)
+    with existing_connection(
+        settings.database_path, busy_timeout_ms=settings.database_busy_timeout_ms
+    ) as connection:
+        accepted_date, accepted_at_ms = connection.execute(
+            "SELECT accepted_terms_date, terms_accepted_at_ms FROM users WHERE id = ?",
+            (str(account_id),),
+        ).fetchone()
+    terms_acceptance = None
+    if accepted_date is not None:
+        terms_acceptance = TermsAcceptanceResponse(
+            terms_date=date.fromisoformat(accepted_date),
+            accepted_at=datetime.fromtimestamp(accepted_at_ms / 1_000, tz=UTC),
+        )
     claims = identity.claims
     return CurrentSessionResponse(
         account=AccountSummary(id=account_id),
@@ -410,4 +448,43 @@ def current_session(
             locale=claims.locale,
         ),
         session_expires_at=datetime.fromtimestamp(session.expires_at_ms / 1_000, tz=UTC),
+        terms_acceptance=terms_acceptance,
+    )
+
+
+@router.put(
+    "/api/v1/me/terms-acceptance",
+    response_model=TermsAcceptanceResponse,
+    dependencies=[Depends(enforce_request_limit)],
+    responses=COMMON_RESPONSES,
+)
+def accept_terms(
+    request: Request,
+    acceptance: AcceptTermsRequest,
+    session: Annotated[ApplicationSession, Depends(authenticated_session)],
+) -> TermsAcceptanceResponse:
+    settings = _settings(request)
+    terms_date = settings.terms_date
+    if terms_date is None:
+        raise ProblemException(
+            status=503,
+            title="Terms unavailable",
+            detail="Terms acceptance is temporarily unavailable.",
+            code="terms_unavailable",
+        )
+    with existing_connection(
+        settings.database_path, busy_timeout_ms=settings.database_busy_timeout_ms
+    ) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        accepted_at_ms = clock.utc_milliseconds()
+        record_terms_acceptance(
+            connection,
+            session.account_id,
+            terms_date=terms_date.isoformat(),
+            accepted_at_ms=accepted_at_ms,
+        )
+        connection.commit()
+    return TermsAcceptanceResponse(
+        terms_date=terms_date,
+        accepted_at=datetime.fromtimestamp(accepted_at_ms / 1_000, tz=UTC),
     )

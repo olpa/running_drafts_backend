@@ -115,6 +115,7 @@ MIGRATIONS = (
         _execute_sql_resource("0007_audio_asset_lifecycle.sql"),
         rebuilds_referenced_tables=True,
     ),
+    Migration(8, _execute_sql_resource("0008_terms_acceptance.sql")),
 )
 MIGRATION_HEAD = MIGRATIONS[-1].version
 

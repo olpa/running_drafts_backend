@@ -13,6 +13,12 @@ IMAGE_TAG=0.1.0 make image
 ```
 
 Each target selects its deployed tag only through `.env.dev` or `.env.prod`.
+Before deploying Terms acceptance, set `TERMS_DATE=YYYY-MM-DD` in the same
+target env file. Use the date displayed on the Terms page served by that
+target's editor. Update the setting and editor page together when publishing
+a revision. With the setting empty, the backend cannot record new acceptance
+and Accounts without acceptance can only read.
+
 For a normal rollout, build the tag named in the target env file, back up an
 existing database, migrate explicitly, and start the target:
 
@@ -87,8 +93,10 @@ Use the corresponding `prod` script and hostname for production.
 
 For the deployed Google smoke, use a fresh private browser, sign in through the
 target editor, verify the requested editor path is restored and `/api/v1/me`
-returns an Account plus `sessionExpiresAt`, create and retrieve a private draft,
-log out, and verify protected access returns `401 authentication_required`.
+returns an Account plus `sessionExpiresAt`. Accept the Terms from the profile
+if needed and verify `termsAcceptance.termsDate` matches the editor's Terms
+page. Create and retrieve a private draft, log out, and verify protected access
+returns `401 authentication_required`.
 Sign in again and verify the same Account and draft return. Record only target,
 timestamp, provider, result, and any safe correlation ID—never credentials,
 authorization codes, tokens, cookies, subjects, emails, or raw claims.

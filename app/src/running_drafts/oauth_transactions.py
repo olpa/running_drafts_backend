@@ -17,6 +17,7 @@ class LoginAttempt:
     nonce: str
     code_verifier: str
     return_to: str
+    accepted_terms: bool
 
 
 def _digest(state: str) -> bytes:
@@ -29,6 +30,7 @@ def create_login_attempt(
     return_to: str,
     *,
     now_ms: int | None = None,
+    accepted_terms: bool = False,
 ) -> LoginAttempt:
     created_at_ms = clock.utc_milliseconds() if now_ms is None else now_ms
     attempt = LoginAttempt(
@@ -37,6 +39,7 @@ def create_login_attempt(
         nonce=secrets.token_urlsafe(32),
         code_verifier=new_pkce_verifier(),
         return_to=return_to,
+        accepted_terms=accepted_terms,
     )
     with existing_connection(
         settings.database_path,
@@ -52,8 +55,8 @@ def create_login_attempt(
                 """
                 INSERT INTO oidc_login_attempts (
                     state_digest, provider, nonce, code_verifier, return_to,
-                    created_at_ms, expires_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    created_at_ms, expires_at_ms, accepted_terms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     _digest(attempt.state),
@@ -63,6 +66,7 @@ def create_login_attempt(
                     return_to,
                     created_at_ms,
                     created_at_ms + LOGIN_ATTEMPT_LIFETIME_MS,
+                    attempt.accepted_terms,
                 ),
             )
             connection.commit()
@@ -87,7 +91,7 @@ def consume_login_attempt(
         try:
             row = connection.execute(
                 """
-                SELECT provider, nonce, code_verifier, return_to
+                SELECT provider, nonce, code_verifier, return_to, accepted_terms
                 FROM oidc_login_attempts
                 WHERE state_digest = ? AND expires_at_ms > ?
                 """,
@@ -109,6 +113,7 @@ def consume_login_attempt(
         nonce=row[1],
         code_verifier=row[2],
         return_to=row[3],
+        accepted_terms=bool(row[4]),
     )
 
 
