@@ -60,7 +60,7 @@ def test_migrate_creates_the_database_at_the_schema_head(tmp_path: Path) -> None
     assert second.returncode == 0, second.stderr
     assert json.loads(first.stdout)["event"] == "database_migrated"
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
         assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert connection.execute("PRAGMA synchronous").fetchone() == (2,)
         assert connection.execute("PRAGMA auto_vacuum").fetchone() == (2,)
@@ -178,7 +178,7 @@ def test_audio_asset_lifecycle_migration_preserves_dependent_rows(tmp_path: Path
 
     assert result.returncode == 0, result.stderr
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
         assert connection.execute(
             """
             SELECT id, created_at_ms, updated_at_ms, is_sealed, seal_reason
@@ -264,7 +264,7 @@ def test_oidc_migration_advances_an_existing_schema_without_losing_accounts(
 
     assert result.returncode == 0, result.stderr
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
         assert connection.execute("SELECT id FROM users").fetchone() == (account_id,)
         tables = {
             row[0]

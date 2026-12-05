@@ -54,11 +54,22 @@ The browser contract is:
 - `POST /auth/logout`
 - `GET /api/v1/me`
 
+Set `TERMS_DATE` to the publication date of the Terms shown in the editor
+(`YYYY-MM-DD`). Google sign-in accepts optional `acceptedTerms=true` when the
+signup checkbox is checked. Existing Accounts accept explicitly with
+`PUT /api/v1/me/terms-acceptance` and `{"acceptedTerms":true}`.
+`GET /api/v1/me` reports `termsAcceptance` as `null` or an object containing
+`termsDate` and `acceptedAt`. Protected writes return
+`403 terms_acceptance_required` until the Account accepts. Reads, sign-in,
+and logout remain available. If `TERMS_DATE` is unset, new acceptance
+cannot be recorded. Set it before rolling out the editor acceptance flow.
+
 For a local HTTP editor, set `SESSION_COOKIE_SECURE=false`; production rejects
 that setting. Run a manual live-provider smoke only against a deployed target:
 open a fresh private browser, start Google login, complete consent, confirm the
 browser returns to the requested editor path, verify `/api/v1/me` reports the
-Account and authoritative expiry, create private content, then log out and
+Account and authoritative expiry, accept Terms from the profile if still needed,
+create private content, then log out and
 confirm protected requests return `401 authentication_required`. Repeat login
 and confirm it resolves the same Account. Do not record tokens, cookies, codes,
 claims, credentials, or provider response bodies as evidence.

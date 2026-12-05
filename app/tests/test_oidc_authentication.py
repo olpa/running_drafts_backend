@@ -5,6 +5,7 @@ import logging
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 from uuid import UUID, uuid4
@@ -107,14 +108,17 @@ def migrated_database(tmp_path: Path) -> Path:
     return path
 
 
-def begin_login(client: TestClient, return_to: str = "/projects") -> str:
-    response = client.get(
-        "/auth/login/google",
-        params={"return_to": return_to},
-        follow_redirects=False,
-    )
+def begin_login(
+    client: TestClient, return_to: str = "/projects", *, accepted_terms: bool = False
+) -> str:
+    params = {"return_to": return_to}
+    if accepted_terms:
+        params["acceptedTerms"] = "true"
+    response = client.get("/auth/login/google", params=params, follow_redirects=False)
     assert response.status_code == 303
-    return parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+    authorization_query = parse_qs(urlsplit(response.headers["location"]).query)
+    assert "acceptedTerms" not in authorization_query
+    return authorization_query["state"][0]
 
 
 def complete_login(client: TestClient, state: str):
@@ -432,11 +436,11 @@ def test_every_terminal_callback_clears_login_attempt(
     provider = FakeGoogleProvider()
     with TestClient(
         create_app(
-            oidc_settings(database_path),
+            oidc_settings(database_path, terms_date="2026-12-05"),
             provider_registry=ProviderRegistry((provider,)),
         )
     ) as client:
-        state = begin_login(client)
+        state = begin_login(client, accepted_terms=True)
         assert _transient_attempt_count(database_path) == 1
 
         if outcome == "missing":
@@ -477,6 +481,11 @@ def test_every_terminal_callback_clears_login_attempt(
     assert response.status_code in {303, 404}
     assert _transient_attempt_count(database_path) == 0
     _assert_state_cookie_cleared(response)
+    with sqlite3.connect(database_path) as connection:
+        count = connection.execute(
+            "SELECT count(*) FROM users WHERE accepted_terms_date IS NOT NULL"
+        ).fetchone()
+    assert count == (int(outcome == "success"),)
 
 
 @pytest.mark.parametrize(
@@ -497,7 +506,7 @@ def test_unexpected_callback_failures_redirect_safely_with_reference_id(
     database_path = migrated_database(tmp_path)
     provider = FakeGoogleProvider()
     app = create_app(
-        oidc_settings(database_path),
+        oidc_settings(database_path, terms_date="2026-12-05"),
         provider_registry=ProviderRegistry((provider,)),
     )
 
@@ -512,9 +521,7 @@ def test_unexpected_callback_failures_redirect_safely_with_reference_id(
         monkeypatch.setattr(provider, "authenticate", fail_provider)
     else:
         failure_target = (
-            "replace_application_session"
-            if failure == "session"
-            else "resolve_or_provision_identity"
+            "rotate_application_session" if failure == "session" else "provision_identity"
         )
         monkeypatch.setattr(f"running_drafts.auth_routes.{failure_target}", fail)
     caplog.set_level(logging.ERROR, logger="running_drafts.auth_routes")
@@ -526,8 +533,13 @@ def test_unexpected_callback_failures_redirect_safely_with_reference_id(
                 "/projects/private?tag=one&authError=forged&tag=two%20words"
                 "&referenceId=old&blank=&authError=again&referenceId=again&tag=%2B"
             ),
+            accepted_terms=True,
         )
         response = complete_login(client, state)
+
+    with sqlite3.connect(database_path) as connection:
+        for table in ("users", "provider_identities", "application_sessions"):
+            assert connection.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
 
     assert response.status_code == 303
     location = response.headers["location"]
@@ -840,7 +852,7 @@ def test_sessions_are_concurrent_local_and_cascade_with_account_deletion(tmp_pat
 
 def test_oidc_sessions_preserve_private_project_ownership(tmp_path: Path) -> None:
     database_path = migrated_database(tmp_path)
-    settings = oidc_settings(database_path)
+    settings = oidc_settings(database_path, terms_date="2026-12-05")
     first = resolve_or_provision_identity(
         settings,
         ProviderClaims(provider="google", issuer="issuer", subject="first"),
@@ -866,6 +878,12 @@ def test_oidc_sessions_preserve_private_project_ownership(tmp_path: Path) -> Non
             domain="testserver.local",
             path="/",
         )
+        acceptance = first_client.put(
+            "/api/v1/me/terms-acceptance",
+            json={"acceptedTerms": True},
+            headers={"Origin": "https://editor.test"},
+        )
+        assert acceptance.status_code == 200
         created = first_client.post(
             "/api/v1/projects",
             json={"idempotencyKey": str(uuid4()), "title": "Private"},
@@ -876,3 +894,85 @@ def test_oidc_sessions_preserve_private_project_ownership(tmp_path: Path) -> Non
     assert created.status_code == 201
     assert unowned.status_code == 404
     assert unowned.json()["code"] == "resource_not_found"
+
+
+@pytest.mark.parametrize("check_signup_box", [False, True])
+def test_signup_terms_checkbox_only_applies_on_account_creation(
+    tmp_path: Path, check_signup_box: bool
+) -> None:
+    settings = oidc_settings(migrated_database(tmp_path), terms_date="2026-12-05")
+    provider = FakeGoogleProvider()
+    app = create_app(settings, provider_registry=ProviderRegistry((provider,)))
+    with TestClient(app) as client:
+        state = begin_login(client, accepted_terms=check_signup_box)
+        complete_login(client, state)
+        me = client.get("/api/v1/me").json()
+        acceptance = me["termsAcceptance"]
+        if check_signup_box:
+            assert acceptance["termsDate"] == "2026-12-05"
+            assert acceptance["acceptedAt"].endswith("Z")
+        else:
+            assert acceptance is None
+
+        logout = client.post("/auth/logout", headers={"Origin": "https://editor.test"})
+        assert logout.status_code == 204
+        settings.terms_date = date(2026, 12, 6)
+        state = begin_login(client, accepted_terms=True)
+        complete_login(client, state)
+        assert client.get("/api/v1/me").json()["termsAcceptance"] == acceptance
+
+
+def test_profile_terms_acceptance_unlocks_existing_and_concurrent_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = oidc_settings(migrated_database(tmp_path), terms_date="2026-12-05")
+    provider = FakeGoogleProvider()
+    app = create_app(settings, provider_registry=ProviderRegistry((provider,)))
+    origin = {"Origin": "https://editor.test"}
+    write_payload = {"idempotencyKey": str(uuid4()), "title": "Project"}
+    with TestClient(app) as client:
+        complete_login(client, begin_login(client))
+        me = client.get("/api/v1/me").json()
+        assert me["termsAcceptance"] is None
+        account_id = UUID(me["account"]["id"])
+        second_session = replace_application_session(settings, account_id, None)
+        assert second_session.accepted_terms_date is None
+        assert client.get("/api/v1/projects").status_code == 200
+        blocked = client.post("/api/v1/projects", json=write_payload, headers=origin)
+        assert blocked.status_code == 403
+        assert blocked.json()["code"] == "terms_acceptance_required"
+        for value in (False, "true", 1):
+            response = client.put(
+                "/api/v1/me/terms-acceptance", json={"acceptedTerms": value}, headers=origin
+            )
+            assert response.status_code == 422
+        assert client.get("/api/v1/me").json()["termsAcceptance"] is None
+
+        now_ms = time.time_ns() // 1_000_000
+        monkeypatch.setattr("running_drafts.clock.utc_milliseconds", lambda: now_ms)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            concurrent = executor.submit(replace_application_session, settings, account_id, None)
+            response = client.put(
+                "/api/v1/me/terms-acceptance", json={"acceptedTerms": True}, headers=origin
+            )
+            concurrent_session = concurrent.result()
+        assert response.status_code == 200
+        acceptance = response.json()
+        assert acceptance["termsDate"] == "2026-12-05"
+        assert client.get("/api/v1/me").json()["termsAcceptance"] == acceptance
+
+        for token in (second_session.token, concurrent_session.token):
+            session = resolve_application_session(settings, token)
+            assert session is not None
+            assert session.accepted_terms_date == "2026-12-05"
+        created = client.post("/api/v1/projects", json=write_payload, headers=origin)
+        assert created.status_code == 201
+
+        now_ms += 1_000
+        repeated = client.put(
+            "/api/v1/me/terms-acceptance", json={"acceptedTerms": True}, headers=origin
+        )
+        assert repeated.status_code == 200
+        assert repeated.json()["termsDate"] == acceptance["termsDate"]
+        assert repeated.json()["acceptedAt"] > acceptance["acceptedAt"]
+        assert client.get("/api/v1/me").json()["termsAcceptance"] == repeated.json()

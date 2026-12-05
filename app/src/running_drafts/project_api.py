@@ -12,7 +12,7 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from running_drafts.auth import authenticated_user_id
+from running_drafts.auth import authenticated_user_id, terms_accepted_user_id
 from running_drafts.models import UUID4, CamelCaseRequest, CamelCaseResponse
 from running_drafts.problems import ProblemDetails, ProblemException
 from running_drafts.project_storage import (
@@ -404,6 +404,7 @@ def project_storage(request: Request) -> ProjectStorage:
 
 
 AuthenticatedUser = Annotated[UUID, Depends(authenticated_user_id)]
+WritableUser = Annotated[UUID, Depends(terms_accepted_user_id)]
 Storage = Annotated[ProjectStorage, Depends(project_storage)]
 
 
@@ -573,7 +574,7 @@ def get_usage(user_id: AuthenticatedUser, storage: Storage) -> UsageResponse:
 def create_project(
     payload: CreateProjectRequest,
     response: Response,
-    user_id: AuthenticatedUser,
+    user_id: WritableUser,
     storage: Storage,
 ) -> ProjectSummaryResponse:
     result = storage.create_project(user_id, payload.idempotency_key, payload.title)
@@ -619,7 +620,7 @@ def get_project(
 def rename_project(
     project_id: UUID4,
     payload: RenameProjectRequest,
-    user_id: AuthenticatedUser,
+    user_id: WritableUser,
     storage: Storage,
 ) -> ProjectSummaryResponse:
     return _project_response(storage.rename_project(user_id, project_id, payload.title))
@@ -633,7 +634,7 @@ def rename_project(
 )
 def delete_project(
     project_id: UUID4,
-    user_id: AuthenticatedUser,
+    user_id: WritableUser,
     storage: Storage,
 ) -> Response:
     storage.delete_project(user_id, project_id)
@@ -650,7 +651,7 @@ def create_section(
     project_id: UUID4,
     payload: CreateSectionRequest,
     response: Response,
-    user_id: AuthenticatedUser,
+    user_id: WritableUser,
     storage: Storage,
 ) -> CreateSectionResponse:
     result = storage.create_section(
@@ -695,7 +696,7 @@ async def upload_audio_frame(
         int,
         Header(alias="X-Frame-End-Ms", ge=0, le=MAX_SQLITE_INTEGER),
     ],
-    user_id: AuthenticatedUser,
+    user_id: WritableUser,
     storage: Storage,
 ) -> FrameAcknowledgementResponse:
     capacity: UploadCapacity = request.app.state.upload_capacity
@@ -764,7 +765,7 @@ def get_audio_asset(
 def complete_audio_asset(
     audio_asset_id: UUID4,
     payload: CompleteAudioAssetRequest,
-    user_id: AuthenticatedUser,
+    user_id: WritableUser,
     storage: Storage,
 ) -> AudioAssetSummaryResponse:
     return _audio_asset_response(
@@ -779,7 +780,7 @@ def complete_audio_asset(
 )
 def interrupt_audio_asset(
     audio_asset_id: UUID4,
-    user_id: AuthenticatedUser,
+    user_id: WritableUser,
     storage: Storage,
 ) -> AudioAssetSummaryResponse:
     return _audio_asset_response(storage.interrupt_audio_asset(user_id, audio_asset_id))
@@ -793,7 +794,7 @@ def interrupt_audio_asset(
 def confirm_audio_asset_ended(
     audio_asset_id: UUID4,
     payload: CompleteAudioAssetRequest,
-    user_id: AuthenticatedUser,
+    user_id: WritableUser,
     storage: Storage,
 ) -> AudioAssetSummaryResponse:
     return _audio_asset_response(

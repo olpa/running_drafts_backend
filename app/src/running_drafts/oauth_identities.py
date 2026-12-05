@@ -1,3 +1,4 @@
+import sqlite3
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
@@ -27,86 +28,97 @@ def resolve_or_provision_identity(
     ) as connection:
         connection.execute("BEGIN IMMEDIATE")
         try:
-            row = connection.execute(
-                """
-                SELECT account_id
-                FROM provider_identities
-                WHERE issuer = ? AND subject = ?
-                """,
-                (claims.issuer, claims.subject),
-            ).fetchone()
-            if row is None:
-                account_id = uuid4()
-                connection.execute(
-                    "INSERT INTO users (id, created_at_ms) VALUES (?, ?)",
-                    (str(account_id), login_at_ms),
-                )
-                connection.execute(
-                    """
-                    INSERT INTO provider_identities (
-                        issuer, subject, account_id, provider, email, email_verified,
-                        display_name, given_name, family_name, picture_url, locale,
-                        microsoft_tenant_id, first_login_at_ms, last_login_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        claims.issuer,
-                        claims.subject,
-                        str(account_id),
-                        claims.provider,
-                        claims.email,
-                        claims.email_verified,
-                        claims.display_name,
-                        claims.given_name,
-                        claims.family_name,
-                        claims.picture_url,
-                        claims.locale,
-                        claims.microsoft_tenant_id,
-                        login_at_ms,
-                        login_at_ms,
-                    ),
-                )
-            else:
-                account_id = UUID(row[0])
-                suspended = connection.execute(
-                    "SELECT suspended_at_ms FROM users WHERE id = ?",
-                    (str(account_id),),
-                ).fetchone()
-                if suspended is not None and suspended[0] is not None:
-                    raise AccountSuspended
-                connection.execute(
-                    """
-                    UPDATE provider_identities
-                    SET email = COALESCE(?, email),
-                        email_verified = COALESCE(?, email_verified),
-                        display_name = COALESCE(?, display_name),
-                        given_name = COALESCE(?, given_name),
-                        family_name = COALESCE(?, family_name),
-                        picture_url = COALESCE(?, picture_url),
-                        locale = COALESCE(?, locale),
-                        microsoft_tenant_id = COALESCE(?, microsoft_tenant_id),
-                        last_login_at_ms = MAX(last_login_at_ms, ?)
-                    WHERE issuer = ? AND subject = ?
-                    """,
-                    (
-                        claims.email,
-                        claims.email_verified,
-                        claims.display_name,
-                        claims.given_name,
-                        claims.family_name,
-                        claims.picture_url,
-                        claims.locale,
-                        claims.microsoft_tenant_id,
-                        login_at_ms,
-                        claims.issuer,
-                        claims.subject,
-                    ),
-                )
+            account_id, _ = provision_identity(connection, claims, login_at_ms=login_at_ms)
             connection.commit()
         except BaseException:
             connection.rollback()
             raise
     return get_account_identity(settings, account_id)
+
+
+def provision_identity(
+    connection: sqlite3.Connection,
+    claims: ProviderClaims,
+    *,
+    login_at_ms: int,
+) -> tuple[UUID, bool]:
+    row = connection.execute(
+        """
+        SELECT account_id
+        FROM provider_identities
+        WHERE issuer = ? AND subject = ?
+        """,
+        (claims.issuer, claims.subject),
+    ).fetchone()
+    created = row is None
+    if row is None:
+        account_id = uuid4()
+        connection.execute(
+            "INSERT INTO users (id, created_at_ms) VALUES (?, ?)",
+            (str(account_id), login_at_ms),
+        )
+        connection.execute(
+            """
+            INSERT INTO provider_identities (
+                issuer, subject, account_id, provider, email, email_verified,
+                display_name, given_name, family_name, picture_url, locale,
+                microsoft_tenant_id, first_login_at_ms, last_login_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                claims.issuer,
+                claims.subject,
+                str(account_id),
+                claims.provider,
+                claims.email,
+                claims.email_verified,
+                claims.display_name,
+                claims.given_name,
+                claims.family_name,
+                claims.picture_url,
+                claims.locale,
+                claims.microsoft_tenant_id,
+                login_at_ms,
+                login_at_ms,
+            ),
+        )
+    else:
+        account_id = UUID(row[0])
+        suspended = connection.execute(
+            "SELECT suspended_at_ms FROM users WHERE id = ?",
+            (str(account_id),),
+        ).fetchone()
+        if suspended is not None and suspended[0] is not None:
+            raise AccountSuspended
+        connection.execute(
+            """
+            UPDATE provider_identities
+            SET email = COALESCE(?, email),
+                email_verified = COALESCE(?, email_verified),
+                display_name = COALESCE(?, display_name),
+                given_name = COALESCE(?, given_name),
+                family_name = COALESCE(?, family_name),
+                picture_url = COALESCE(?, picture_url),
+                locale = COALESCE(?, locale),
+                microsoft_tenant_id = COALESCE(?, microsoft_tenant_id),
+                last_login_at_ms = MAX(last_login_at_ms, ?)
+            WHERE issuer = ? AND subject = ?
+            """,
+            (
+                claims.email,
+                claims.email_verified,
+                claims.display_name,
+                claims.given_name,
+                claims.family_name,
+                claims.picture_url,
+                claims.locale,
+                claims.microsoft_tenant_id,
+                login_at_ms,
+                claims.issuer,
+                claims.subject,
+            ),
+        )
+    return account_id, created
 
 
 def get_account_identity(settings: Settings, account_id: UUID) -> AccountIdentity:
