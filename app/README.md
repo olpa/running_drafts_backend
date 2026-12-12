@@ -253,9 +253,11 @@ development and production SQLite directories under
 IMAGE_TAG=0.1.0 make image
 ```
 
-The deployment Compose file publishes plain HTTP on loopback only. boringproxy
-owns public HTTPS and its certificates. See [`deployment/README.md`](deployment/README.md)
-for target names, ports, migration, startup, backup, and rollback commands.
+The deployment Compose file publishes plain HTTP on loopback only. Caddy
+provides public HTTPS and manages certificates for development. Production
+will use the same setup when its public route is added. See the
+[deployment runbook](deployment/README.md) for ingress, ports, migration,
+startup, backup, and rollback.
 
 The real-browser ordered WebM assembly evidence and deterministic empty-audio
 fixture are documented in [`../docs/webm-assembly-evidence.md`](../docs/webm-assembly-evidence.md).
