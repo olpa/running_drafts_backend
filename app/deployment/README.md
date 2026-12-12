@@ -38,11 +38,41 @@ API-only `/staging` path. The API validates that directory at startup and uses
 the independent database and staging minimum-free-byte settings from the target
 environment. Being below a minimum rejects new ingestion or staging but does
 not make readiness fail.
-boringproxy terminates public HTTPS for `drafts-api-dev.handsfree.vc` and
-`drafts-api.handsfree.vc` and proxies plain HTTP to those listeners. Its route
-database owns certificate issuance and renewal; this deployment owns no TLS
-private keys. The boringproxy routes use server TLS termination and target
-ports 18081 and 18082 respectively.
+
+The host runs Caddy through the enabled `caddy.service` systemd unit. The
+development DNS records point to the host, and `/etc/caddy/Caddyfile` defines
+the public routes.
+
+| Hostname | HTTP upstream |
+| --- | --- |
+| `drafts-api-dev.handsfree.vc` | `127.0.0.1:18081` |
+| `drafts-dev.handsfree.vc` | `127.0.0.1:18083` |
+
+Caddy listens on ports 80 and 443, redirects HTTP to HTTPS, and automatically
+obtains and renews the certificates. Production is planned to use the same pattern with
+`drafts-api.handsfree.vc` forwarding to `127.0.0.1:18082`. The current Caddy
+configuration serves development only.
+
+Runtime logs are available through `journalctl -u caddy`. Caddy also writes
+JSON files under `/rnotes/var/log/caddy/`:
+
+- `drafts-api-dev.access.log` records development API requests, including
+  their status, duration, and response size.
+- `error.log` records Caddy runtime errors. API HTTP statuses are recorded in
+  the access log.
+
+The file log configuration strips query strings from request URIs and drops
+request and response headers. Each file rolls at 10 MiB and retains up to five
+archives for up to seven days. The directory is owned by the Caddy service
+account and has mode `0750`.
+
+Keep a copy of the active Caddyfile before changing ingress. Validate changes
+with `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`, then
+apply them with `sudo systemctl reload caddy`. To roll back a later Caddy
+configuration change, restore the previous working Caddyfile, validate it, and
+reload. Rolling back the initial ingress cutover requires an operator decision:
+stop and disable Caddy before relaunching the prior proxy so the two processes
+do not compete for ports 80 and 443.
 
 The health endpoints are public. Browser authentication uses direct Google OIDC
 and server-side Application Sessions. Development and production use separate
@@ -89,7 +119,8 @@ curl --fail https://drafts-api-dev.handsfree.vc/health/live
 curl --fail https://drafts-api-dev.handsfree.vc/health/ready
 ```
 
-Use the corresponding `prod` script and hostname for production.
+Use `status-prod.sh` for local production readiness. Run the public production
+checks once its HTTPS route is configured.
 
 For the deployed Google smoke, use a fresh private browser, sign in through the
 target editor, verify the requested editor path is restored and `/api/v1/me`
