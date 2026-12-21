@@ -182,6 +182,7 @@ class SectionSummary:
     id: UUID
     position: int
     audio_asset: AudioAssetSummary
+    title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +214,7 @@ class StagedAudioDownload:
     section_position: int
     seal_reason: SealReason
     content_length: int
+    section_title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -447,6 +449,7 @@ class ProjectStorage:
                 SELECT
                     sections.id AS section_id,
                     sections.position,
+                    sections.title AS section_title,
                     audio_assets.id AS audio_asset_id,
                     audio_assets.media_type,
                     audio_assets.is_sealed,
@@ -467,6 +470,7 @@ class ProjectStorage:
             SectionSummary(
                 id=UUID(row["section_id"]),
                 position=row["position"],
+                title=row["section_title"],
                 audio_asset=_audio_asset_summary(row),
             )
             for row in rows
@@ -524,6 +528,42 @@ class ProjectStorage:
                 title=title,
                 created_at_ms=existing["created_at_ms"],
                 updated_at_ms=updated_at_ms,
+            )
+
+    def rename_section(
+        self, owner_id: UUID, project_id: UUID, section_id: UUID, title: str
+    ) -> SectionSummary:
+        title = normalize_title(title)
+        with self._transaction() as connection:
+            self._assert_account_active(connection, owner_id)
+            row = connection.execute(
+                """
+                SELECT audio_assets.*, audio_assets.id AS audio_asset_id,
+                       sections.position, sections.title AS section_title,
+                       projects.updated_at_ms AS project_updated_at_ms
+                FROM sections
+                JOIN projects ON projects.id = sections.project_id
+                JOIN audio_assets ON audio_assets.section_id = sections.id
+                WHERE projects.owner_id = ? AND projects.id = ? AND sections.id = ?
+                """,
+                (str(owner_id), str(project_id), str(section_id)),
+            ).fetchone()
+            if row is None:
+                raise ResourceNotFound
+            if row["section_title"] != title:
+                connection.execute(
+                    "UPDATE sections SET title = ? WHERE id = ?", (title, str(section_id))
+                )
+                updated_at_ms = max(self._clock_ms(), row["project_updated_at_ms"] + 1)
+                connection.execute(
+                    "UPDATE projects SET updated_at_ms = ? WHERE id = ?",
+                    (updated_at_ms, str(project_id)),
+                )
+            return SectionSummary(
+                id=section_id,
+                position=row["position"],
+                title=title,
+                audio_asset=_audio_asset_summary(row),
             )
 
     def delete_project(self, owner_id: UUID, project_id: UUID) -> None:
@@ -970,6 +1010,7 @@ class ProjectStorage:
                 SELECT
                     projects.title,
                     sections.position,
+                    sections.title AS section_title,
                     audio_assets.is_sealed,
                     audio_assets.seal_reason,
                     audio_assets.next_expected_sequence,
@@ -1019,6 +1060,7 @@ class ProjectStorage:
                     stream=staged,
                     project_title=asset["title"],
                     section_position=asset["position"],
+                    section_title=asset["section_title"],
                     seal_reason=asset["seal_reason"],
                     content_length=content_length,
                 )
@@ -1089,6 +1131,7 @@ class ProjectStorage:
             stream=staged,
             project_title=asset["title"],
             section_position=asset["position"],
+            section_title=asset["section_title"],
             seal_reason=asset["seal_reason"],
             content_length=content_length,
         )

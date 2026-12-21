@@ -23,6 +23,7 @@ from running_drafts.project_storage import (
     ProjectStorage,
     ProjectSummary,
     SectionCreation,
+    SectionSummary,
     StagedAudioDownload,
     UnsupportedMediaType,
     canonicalize_media_type,
@@ -129,6 +130,10 @@ class RenameProjectRequest(CamelCaseRequest):
             raise ValueError(str(error)) from None
 
 
+class RenameSectionRequest(RenameProjectRequest):
+    pass
+
+
 class CreateSectionRequest(CamelCaseRequest):
     idempotency_key: UUID4
     media_type: str
@@ -173,6 +178,7 @@ class AudioAssetReadResponse(CamelCaseResponse):
 class SectionSummaryResponse(CamelCaseResponse):
     id: UUID
     position: int
+    title: str | None
     audio_asset: AudioAssetSummaryResponse
 
 
@@ -270,6 +276,15 @@ def _audio_asset_response(asset: AudioAssetSummary) -> AudioAssetSummaryResponse
     )
 
 
+def _section_response(section: SectionSummary) -> SectionSummaryResponse:
+    return SectionSummaryResponse(
+        id=section.id,
+        position=section.position,
+        title=section.title,
+        audio_asset=_audio_asset_response(section.audio_asset),
+    )
+
+
 def _project_detail_response(detail: ProjectDetail) -> ProjectDetailResponse:
     project = _project_response(detail.project)
     server_time = _datetime(detail.server_time_ms)
@@ -278,14 +293,7 @@ def _project_detail_response(detail: ProjectDetail) -> ProjectDetailResponse:
         **project.model_dump(),
         server_time=server_time,
         document=DocumentResponse(
-            sections=[
-                SectionSummaryResponse(
-                    id=section.id,
-                    position=section.position,
-                    audio_asset=_audio_asset_response(section.audio_asset),
-                )
-                for section in detail.sections
-            ]
+            sections=[_section_response(section) for section in detail.sections]
         ),
     )
 
@@ -317,12 +325,11 @@ def _download_suffix(download: StagedAudioDownload) -> str:
     return f"-section-{download.section_position + 1}.webm"
 
 
-def _download_filename(download: StagedAudioDownload) -> str:
-    suffix = _download_suffix(download)
+def _filename_slug(title: str) -> str:
     slug_parts: list[str] = []
     separator_pending = False
     retained_base = False
-    for character in unicodedata.normalize("NFC", download.project_title):
+    for character in unicodedata.normalize("NFC", title):
         category = unicodedata.category(character)[0]
         if category in {"L", "N"} or (category == "M" and retained_base):
             if separator_pending and slug_parts:
@@ -333,7 +340,18 @@ def _download_filename(download: StagedAudioDownload) -> str:
         else:
             separator_pending = True
             retained_base = False
-    slug = "".join(slug_parts) or "untitled"
+    return "".join(slug_parts)
+
+
+def _download_filename(download: StagedAudioDownload) -> str:
+    suffix = _download_suffix(download)
+    if download.section_title is not None:
+        section_slug = _filename_slug(download.section_title) or "untitled"
+        section_limit = 240 - len(b"untitled") - len(suffix.encode()) - 1
+        while len(section_slug.encode()) > section_limit:
+            section_slug = section_slug[:-1]
+        suffix = f"{suffix[:-5]}-{section_slug.rstrip('-')}.webm"
+    slug = _filename_slug(download.project_title) or "untitled"
     maximum_slug_bytes = 240 - len(suffix.encode())
     while len(slug.encode()) > maximum_slug_bytes:
         slug = slug[:-1]
@@ -662,6 +680,21 @@ def create_section(
     )
     response.headers["Location"] = f"/api/v1/projects/{project_id}"
     return _section_creation_response(result.value)
+
+
+@router.patch(
+    "/projects/{project_id}/sections/{section_id}",
+    response_model=SectionSummaryResponse,
+    responses=NOT_FOUND_RESPONSES,
+)
+def rename_section(
+    project_id: UUID4,
+    section_id: UUID4,
+    payload: RenameSectionRequest,
+    user_id: WritableUser,
+    storage: Storage,
+) -> SectionSummaryResponse:
+    return _section_response(storage.rename_section(user_id, project_id, section_id, payload.title))
 
 
 @router.put(

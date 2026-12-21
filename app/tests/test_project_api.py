@@ -980,6 +980,48 @@ def test_user_resolved_download_preserves_exact_audio_and_common_filename(
     assert "Resolved-Notes-section-1.webm" in downloaded.headers["content-disposition"]
 
 
+def test_rename_section_persists_title_and_changes_download_filename(client: TestClient) -> None:
+    project = create_project(client, title="My Project")
+    project_url = f"/api/v1/projects/{project['id']}"
+    section, _ = create_section(client, project["id"])
+    section_url = f"{project_url}/sections/{section['sectionId']}"
+    before = client.get(project_url, headers=auth()).json()
+    assert before["document"]["sections"][0]["title"] is None
+
+    invalid = client.patch(section_url, json={"title": " "}, headers=auth())
+    assert invalid.status_code == 422
+    other = create_project(client, title="Other Project")
+    mismatched = client.patch(
+        f"/api/v1/projects/{other['id']}/sections/{section['sectionId']}",
+        json={"title": "First Draft"},
+        headers=auth(),
+    )
+    assert mismatched.status_code == 404
+
+    renamed = client.patch(section_url, json={"title": " First Draft "}, headers=auth())
+    assert renamed.status_code == 200
+    assert renamed.json()["title"] == "First Draft"
+    refreshed = client.get(project_url, headers=auth()).json()
+    assert refreshed["document"]["sections"] == [renamed.json()]
+    assert refreshed["updatedAt"] > before["updatedAt"]
+
+    same = client.patch(section_url, json={"title": " First Draft "}, headers=auth())
+    assert same.json() == renamed.json()
+    assert client.get(project_url, headers=auth()).json()["updatedAt"] == refreshed["updatedAt"]
+
+    asset_id = section["audioAssetId"]
+    assert upload_frame(client, asset_id, 0).status_code == 200
+    assert (
+        client.post(
+            f"/api/v1/audio-assets/{asset_id}/complete", json={"frameCount": 1}, headers=auth()
+        ).status_code
+        == 200
+    )
+    downloaded = client.get(f"/api/v1/audio-assets/{asset_id}/download", headers=auth())
+    assert downloaded.status_code == 200
+    assert "My-Project-section-1-First-Draft.webm" in downloaded.headers["content-disposition"]
+
+
 def test_sealed_audio_download_returns_exact_ordered_frames(client: TestClient) -> None:
     project = create_project(client, title="October Notes")
     section, _response = create_section(client, project["id"])

@@ -116,6 +116,7 @@ MIGRATIONS = (
         rebuilds_referenced_tables=True,
     ),
     Migration(8, _execute_sql_resource("0008_terms_acceptance.sql")),
+    Migration(9, _execute_sql_resource("0009_section_titles.sql")),
 )
 MIGRATION_HEAD = MIGRATIONS[-1].version
 
