@@ -47,6 +47,11 @@ class Settings(DatabaseSettings):
         validation_alias="GOOGLE_CLIENT_SECRET",
     )
     google_redirect_uri: str | None = Field(default=None, validation_alias="GOOGLE_REDIRECT_URI")
+    apple_client_id: str | None = Field(default=None, validation_alias="APPLE_CLIENT_ID")
+    apple_client_secret: SecretStr | None = Field(
+        default=None, validation_alias="APPLE_CLIENT_SECRET"
+    )
+    apple_redirect_uri: str | None = Field(default=None, validation_alias="APPLE_REDIRECT_URI")
     terms_date: date | None = Field(default=None, validation_alias="TERMS_DATE")
     stripe_secret_key: SecretStr | None = Field(default=None, validation_alias="STRIPE_SECRET_KEY")
     stripe_webhook_secret: SecretStr | None = Field(
@@ -125,6 +130,9 @@ class Settings(DatabaseSettings):
         "google_client_id",
         "google_client_secret",
         "google_redirect_uri",
+        "apple_client_id",
+        "apple_client_secret",
+        "apple_redirect_uri",
         "terms_date",
         "test_control_bootstrap_credential",
         "test_control_derivation_key",
@@ -155,6 +163,24 @@ class Settings(DatabaseSettings):
             raise ValueError("must be an absolute HTTP(S) URL without a fragment")
         return value.rstrip("/")
 
+    @field_validator("apple_redirect_uri")
+    @classmethod
+    def validate_apple_redirect_uri(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlsplit(value)
+        hostname = parsed.hostname or ""
+        if (
+            parsed.scheme != "https"
+            or "." not in hostname
+            or hostname.rsplit(".", 1)[-1].isdigit()
+            or parsed.username is not None
+            or parsed.fragment
+            or parsed.query
+        ):
+            raise ValueError("APPLE_REDIRECT_URI must be an HTTPS callback on a domain name")
+        return value
+
     @field_validator("download_staging_directory")
     @classmethod
     def validate_staging_path(cls, value: Path) -> Path:
@@ -171,6 +197,14 @@ class Settings(DatabaseSettings):
         )
         if any(configured) and not all(configured):
             raise ValueError("Google OIDC configuration is incomplete")
+        apple_configured = (
+            self.apple_client_id is not None,
+            self.apple_client_secret is not None
+            and bool(self.apple_client_secret.get_secret_value()),
+            self.apple_redirect_uri is not None,
+        )
+        if any(apple_configured) and not all(apple_configured):
+            raise ValueError("Apple OIDC configuration is incomplete")
         if self.public_editor_url is None:
             raise ValueError("PUBLIC_EDITOR_URL is required")
         if self.public_editor_url not in self.allowed_origins:

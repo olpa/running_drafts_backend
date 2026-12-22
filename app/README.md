@@ -38,7 +38,24 @@ separate Google registrations. Register these exact deployed callbacks:
 - development: `https://drafts-api-dev.handsfree.vc/auth/callback/google`
 - production: `https://drafts-api.handsfree.vc/auth/callback/google`
 
-The backend uses Authorization Code flow with state, nonce, and PKCE S256.
+For Apple, create a Services ID for each deployment and associate it with a
+primary App ID enabled for Sign in with Apple. Register the corresponding HTTPS
+return URL in Apple Developer:
+
+- development: `https://drafts-api-dev.handsfree.vc/auth/callback/apple`
+- production: `https://drafts-api.handsfree.vc/auth/callback/apple`
+
+Set `APPLE_CLIENT_ID` to the Services ID, `APPLE_REDIRECT_URI` to the registered
+return URL, and `APPLE_CLIENT_SECRET` to the signed client secret JWT. Follow
+[Apple's client-secret instructions](https://developer.apple.com/documentation/signinwithapplerestapi/creating-a-client-secret)
+using the team's Sign in with Apple key. Store the JWT in the deployment secret
+store and replace it before expiry. Apple allows a lifetime of up to six months.
+Keep the signing key in the operator's secret store. Leave all three settings
+empty to disable Apple in local environments.
+
+Both integrations use Authorization Code flow with state and nonce. Google
+additionally uses PKCE S256. Apple sends a form POST so its authorization attempt
+uses a short-lived Secure, SameSite=None state cookie.
 Provider tokens are validated during the callback and never persisted. A
 successful callback creates an opaque 14-day Application Session in the SQLite
 database and sends only its random identifier as a host-only, HttpOnly,
@@ -50,12 +67,13 @@ The browser contract is:
 
 - `GET /api/v1/auth/providers`
 - `GET /auth/login/{provider}?return_to=/projects`
-- `GET /auth/callback/{provider}`
+- `GET /auth/callback/google`
+- `POST /auth/callback/apple`
 - `POST /auth/logout`
 - `GET /api/v1/me`
 
 Set `TERMS_DATE` to the publication date of the Terms shown in the editor
-(`YYYY-MM-DD`). Google sign-in accepts optional `acceptedTerms=true` when the
+(`YYYY-MM-DD`). Both providers accept optional `acceptedTerms=true` when the
 signup checkbox is checked. Existing Accounts accept explicitly with
 `PUT /api/v1/me/terms-acceptance` and `{"acceptedTerms":true}`.
 `GET /api/v1/me` reports `termsAcceptance` as `null` or an object containing
@@ -66,12 +84,15 @@ cannot be recorded. Set it before rolling out the editor acceptance flow.
 
 For a local HTTP editor, set `SESSION_COOKIE_SECURE=false`; production rejects
 that setting. Run a manual live-provider smoke only against a deployed target:
-open a fresh private browser, start Google login, complete consent, confirm the
+open a fresh private browser, start sign-in with each enabled provider, complete consent, confirm the
 browser returns to the requested editor path, verify `/api/v1/me` reports the
 Account and authoritative expiry, accept Terms from the profile if still needed,
 create private content, then log out and
 confirm protected requests return `401 authentication_required`. Repeat login
-and confirm it resolves the same Account. Do not record tokens, cookies, codes,
+and confirm it resolves the same Account. For Apple, use a test Apple Account
+that has never authorized that Services ID to verify the first sign-in and
+choose Hide My Email to verify the relay address. Check that the name is still
+shown on return. Repeat the smoke on development and production. Do not record tokens, cookies, codes,
 claims, credentials, or provider response bodies as evidence.
 
 ## Stripe billing
