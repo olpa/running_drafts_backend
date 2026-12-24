@@ -16,6 +16,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from running_drafts.auth import SESSION_COOKIE_NAME
 from running_drafts.auth_routes import router as auth_router
+from running_drafts.billing_api import create_billing
+from running_drafts.billing_api import router as billing_router
 from running_drafts.database import (
     DatabaseBusy,
     DatabaseConfigurationError,
@@ -177,6 +179,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = settings
+    app.state.billing = create_billing(settings)
     app.state.provider_registry = provider_registry or create_provider_registry(settings)
     app.state.download_capacity = DownloadCapacity(settings.max_staged_download_files)
     app.state.request_limiter = RequestLimiter(
@@ -596,4 +599,5 @@ def create_app(
     app.include_router(health)
     app.include_router(auth_router)
     app.include_router(project_router)
+    app.include_router(billing_router)
     return app

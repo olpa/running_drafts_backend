@@ -15,9 +15,12 @@ from running_drafts.account_admin import (
     GrantIdConflict,
 )
 from running_drafts.api import create_app
+from running_drafts.billing_api import create_billing
+from running_drafts.database import DatabaseBusy
 from running_drafts.maintenance import MaintenanceError, incremental_vacuum
 from running_drafts.migrations import MigrationError, migrate
 from running_drafts.settings import DatabaseSettings, Settings
+from running_drafts.stripe_reconciliation import StripeReconciliation
 from running_drafts.structured_logging import LOGGING_CONFIG, write_event
 
 
@@ -28,6 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     vacuum = commands.add_parser("incremental-vacuum")
     vacuum.add_argument("--pages", type=int, default=1_000)
     commands.add_parser("serve")
+    commands.add_parser("reconcile-billing")
     find = commands.add_parser("account-find")
     find.add_argument("--email", required=True)
     for name in ("allowance-grant-create", "allowance-grant-patch"):
@@ -109,6 +113,16 @@ def run(argv: Sequence[str] | None = None) -> int:
                 pagesAfter=result.pages_after,
                 reclaimedPages=result.reclaimed_pages,
             )
+            return 0
+        if arguments.command == "reconcile-billing":
+            billing = create_billing(Settings())
+            if billing is None:
+                raise RuntimeError("Stripe billing is disabled")
+            try:
+                StripeReconciliation(billing).reconcile_due()
+            except DatabaseBusy:
+                raise RuntimeError("Some billing Accounts need a reconciliation retry") from None
+            write_event("billing_reconciliation_completed")
             return 0
         if arguments.command == "serve":
             settings = Settings()

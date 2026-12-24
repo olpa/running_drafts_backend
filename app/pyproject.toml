@@ -8,6 +8,7 @@ dependencies = [
     "httpx>=0.28",
     "joserfc>=1.7",
     "pydantic-settings>=2.11",
+    "stripe>=17.2.0",
     "uvicorn>=0.37",
 ]
 

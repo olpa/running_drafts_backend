@@ -12,6 +12,8 @@ from uuid import uuid4
 
 import pytest
 
+from running_drafts.migrations import MIGRATION_HEAD
+
 APP_DIRECTORY = Path(__file__).parents[1]
 RUN_CONTAINER_TESTS = os.environ.get("RUN_CONTAINER_TESTS") == "1"
 
@@ -115,7 +117,7 @@ def test_compose_migrates_serves_controls_and_restarts() -> None:
         identity = compose("exec", "-T", "api", "id", "-u")
         base_url = api_base_url()
 
-        assert last_json_event(migrated.stdout)["schema_version"] == 9
+        assert last_json_event(migrated.stdout)["schema_version"] == MIGRATION_HEAD
         assert identity.stdout.strip() == "1000"
         try:
             assert wait_for(f"{base_url}/health/live") == {"status": "ok"}
