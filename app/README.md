@@ -74,6 +74,29 @@ confirm protected requests return `401 authentication_required`. Repeat login
 and confirm it resolves the same Account. Do not record tokens, cookies, codes,
 claims, credentials, or provider response bodies as evidence.
 
+## Stripe billing
+
+Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRO_PRICE_ID`,
+`STRIPE_PORTAL_CONFIGURATION_ID`, and `PAID_TERMS_VERSION` together. Point the
+Stripe Checkout Terms of Service setting at the paid terms. Set
+`PAID_TERMS_VERSION` to the identifier for that published version. When the
+billing settings are absent, the capability endpoint reports billing disabled.
+Use a runtime Stripe key with permission to create Customers and Checkout or
+Portal sessions, read the billing records used for reconciliation, and cancel
+subscriptions after a confirmed full refund when necessary.
+
+- `GET /api/v1/me/billing` reports Checkout and subscription-management
+  capabilities, payment status, and scheduled cancellation.
+- `POST /api/v1/me/billing/checkout` and `POST /api/v1/me/billing/portal`
+  require an Application Session and return the hosted Stripe URL. Configure
+  Stripe’s one-subscription protection for the offer.
+- `POST /api/v1/billing/stripe/webhook` accepts signed Stripe notifications.
+  The product Terraform module declares the event subscriptions.
+- `running-drafts reconcile-billing` checks due Accounts and applies expiry
+  using the same domain rules. It needs the API environment and access to the
+  application database. Periodic execution is tracked in
+  [backend #52](https://github.com/olpa/running_drafts_backend/issues/52).
+
 ## Online fixture control
 
 The optional test-control API is available in any environment only when both

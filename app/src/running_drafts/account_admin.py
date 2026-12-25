@@ -208,39 +208,45 @@ class AccountAdministration:
 
     def change_plan(self, account_id: UUID, plan: Plan) -> MutationResult[Plan]:
         with self._transaction() as connection:
-            self._require_account(connection, account_id)
-            before = Plan(
-                connection.execute(
-                    "SELECT plan FROM users WHERE id = ?",
-                    (str(account_id),),
-                ).fetchone()[0]
-            )
-            if before is Plan.PRO and plan is Plan.FREE:
-                used_bytes = connection.execute(
-                    "SELECT stored_audio_bytes FROM users WHERE id = ?",
-                    (str(account_id),),
-                ).fetchone()[0]
-                existing = self._downgrade_grant(connection, account_id)
-                granted_bytes = max(existing.stored_bytes if existing else 0, used_bytes)
-                grant_id = existing.id if existing else uuid4()
-                now_ms = clock.utc_milliseconds()
-                connection.execute(
-                    """
-                    INSERT INTO allowance_grants (
-                        id, account_id, kind, stored_bytes, duration_ms,
-                        created_at_ms, updated_at_ms
-                    ) VALUES (?, ?, 'downgrade', ?, 0, ?, ?)
-                    ON CONFLICT(account_id) WHERE kind = 'downgrade'
-                    DO UPDATE SET stored_bytes = MAX(stored_bytes, excluded.stored_bytes),
-                                  updated_at_ms = excluded.updated_at_ms
-                    """,
-                    (str(grant_id), str(account_id), granted_bytes, now_ms, now_ms),
-                )
+            return self.apply_plan(connection, account_id, plan)
+
+    @staticmethod
+    def apply_plan(
+        connection: sqlite3.Connection, account_id: UUID, plan: Plan
+    ) -> MutationResult[Plan]:
+        AccountAdministration._require_account(connection, account_id)
+        before = Plan(
             connection.execute(
-                "UPDATE users SET plan = ? WHERE id = ?",
-                (plan.value, str(account_id)),
+                "SELECT plan FROM users WHERE id = ?",
+                (str(account_id),),
+            ).fetchone()[0]
+        )
+        if before is Plan.PRO and plan is Plan.FREE:
+            used_bytes = connection.execute(
+                "SELECT stored_audio_bytes FROM users WHERE id = ?",
+                (str(account_id),),
+            ).fetchone()[0]
+            existing = AccountAdministration._downgrade_grant(connection, account_id)
+            granted_bytes = max(existing.stored_bytes if existing else 0, used_bytes)
+            grant_id = existing.id if existing else uuid4()
+            now_ms = clock.utc_milliseconds()
+            connection.execute(
+                """
+                INSERT INTO allowance_grants (
+                    id, account_id, kind, stored_bytes, duration_ms,
+                    created_at_ms, updated_at_ms
+                ) VALUES (?, ?, 'downgrade', ?, 0, ?, ?)
+                ON CONFLICT(account_id) WHERE kind = 'downgrade'
+                DO UPDATE SET stored_bytes = MAX(stored_bytes, excluded.stored_bytes),
+                              updated_at_ms = excluded.updated_at_ms
+                """,
+                (str(grant_id), str(account_id), granted_bytes, now_ms, now_ms),
             )
-            return MutationResult(before, plan)
+        connection.execute(
+            "UPDATE users SET plan = ? WHERE id = ?",
+            (plan.value, str(account_id)),
+        )
+        return MutationResult(before, plan)
 
     @staticmethod
     def _grant_by_id(connection: sqlite3.Connection, grant_id: UUID) -> Grant | None:

@@ -48,6 +48,15 @@ class Settings(DatabaseSettings):
     )
     google_redirect_uri: str | None = Field(default=None, validation_alias="GOOGLE_REDIRECT_URI")
     terms_date: date | None = Field(default=None, validation_alias="TERMS_DATE")
+    stripe_secret_key: SecretStr | None = Field(default=None, validation_alias="STRIPE_SECRET_KEY")
+    stripe_webhook_secret: SecretStr | None = Field(
+        default=None, validation_alias="STRIPE_WEBHOOK_SECRET"
+    )
+    stripe_pro_price_id: str | None = Field(default=None, validation_alias="STRIPE_PRO_PRICE_ID")
+    stripe_portal_configuration_id: str | None = Field(
+        default=None, validation_alias="STRIPE_PORTAL_CONFIGURATION_ID"
+    )
+    paid_terms_version: str | None = Field(default=None, validation_alias="PAID_TERMS_VERSION")
     session_cookie_secure: bool = Field(default=True, validation_alias="SESSION_COOKIE_SECURE")
     server_host: str = Field(default="0.0.0.0", validation_alias="SERVER_HOST")
     server_port: int = Field(default=8000, ge=1, le=65_535, validation_alias="SERVER_PORT")
@@ -107,6 +116,11 @@ class Settings(DatabaseSettings):
         return origins
 
     @field_validator(
+        "stripe_secret_key",
+        "stripe_webhook_secret",
+        "stripe_pro_price_id",
+        "stripe_portal_configuration_id",
+        "paid_terms_version",
         "public_editor_url",
         "google_client_id",
         "google_client_secret",
@@ -175,6 +189,23 @@ class Settings(DatabaseSettings):
         ):
             raise ValueError("GOOGLE_REDIRECT_URI must use HTTPS in production")
         return self
+
+    @model_validator(mode="after")
+    def validate_billing(self) -> Settings:
+        configured = (
+            self.stripe_secret_key,
+            self.stripe_webhook_secret,
+            self.stripe_pro_price_id,
+            self.stripe_portal_configuration_id,
+            self.paid_terms_version,
+        )
+        if any(configured) and not all(configured):
+            raise ValueError("Stripe billing configuration is incomplete")
+        return self
+
+    @property
+    def billing_enabled(self) -> bool:
+        return self.stripe_secret_key is not None
 
     @property
     def test_control_enabled(self) -> bool:
