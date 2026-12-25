@@ -24,6 +24,10 @@ SUBSCRIPTION_EVENTS = frozenset({"customer.subscription.updated", "customer.subs
 REFUND_EVENTS = frozenset({"charge.refunded", "refund.created", "refund.updated"})
 
 
+class BillingRevisionChanged(DatabaseBusy):
+    """Another delivery changed billing state while Stripe was being read."""
+
+
 def stripe_id(value) -> str | None:
     return value.get("id") if isinstance(value, dict) else value
 
@@ -40,7 +44,8 @@ class StripeReconciliation:
 
     def event(self, event: dict, received_ms: int) -> None:
         kind = event["type"]
-        if kind not in CHECKOUT_EVENTS | INVOICE_EVENTS | SUBSCRIPTION_EVENTS | REFUND_EVENTS:
+        supported = CHECKOUT_EVENTS | INVOICE_EVENTS | SUBSCRIPTION_EVENTS | REFUND_EVENTS
+        if kind not in supported and kind != "customer.deleted":
             return
 
         with self.billing.connection(write=True) as connection:
@@ -70,6 +75,8 @@ class StripeReconciliation:
             self.subscription(invoice_subscription(invoice), notification_invoice=invoice)
         elif kind in SUBSCRIPTION_EVENTS:
             self.subscription(obj["id"])
+        elif kind == "customer.deleted":
+            self.billing.detach_customer(obj["id"])
         else:
             self.refund(obj)
 
@@ -125,6 +132,30 @@ class StripeReconciliation:
     ) -> None:
         if not subscription_id:
             return
+        for attempt in range(3):
+            try:
+                self._reconcile_subscription(
+                    subscription_id,
+                    session=session,
+                    first_received=first_received,
+                    checkout_failure=checkout_failure,
+                    notification_invoice=notification_invoice,
+                )
+                return
+            except BillingRevisionChanged:
+                if attempt == 2:
+                    logger.warning("billing outcome=concurrent_update_retry_exhausted")
+                    raise
+
+    def _reconcile_subscription(
+        self,
+        subscription_id: str,
+        *,
+        session: dict | None,
+        first_received: int | None,
+        checkout_failure: bool,
+        notification_invoice: dict | None,
+    ) -> None:
         subscription = self.stripe.subscriptions.retrieve(subscription_id).to_dict()
         attempt_id = (subscription.get("metadata") or {}).get("billing_attempt_id")
         if not attempt_id:
@@ -197,6 +228,7 @@ class StripeReconciliation:
         cancellation = subscription.get("cancellation_details") or {}
         ends_at_period = bool(
             subscription.get("cancel_at_period_end")
+            or subscription.get("cancel_at")
             or (status == "canceled" and cancellation.get("reason") == "cancellation_requested")
         )
         terminal = status in {"canceled", "incomplete_expired", "unpaid"}
@@ -248,7 +280,7 @@ class StripeReconciliation:
                 ),
             )
             if updated.rowcount != 1:
-                raise DatabaseBusy
+                raise BillingRevisionChanged
             connection.execute(
                 """
                 UPDATE billing_checkout_attempts SET state = ?,

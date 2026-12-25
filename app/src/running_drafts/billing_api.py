@@ -1,3 +1,4 @@
+import logging
 from typing import Annotated
 
 import stripe
@@ -9,6 +10,7 @@ from running_drafts.project_api import AuthenticatedUser, enforce_request_limit
 from running_drafts.settings import Settings
 from running_drafts.stripe_reconciliation import StripeReconciliation
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["billing"])
 
 
@@ -101,7 +103,13 @@ def stripe_webhook(
         ) from None
     try:
         StripeReconciliation(billing).event(event.to_dict(), received)
-    except stripe.StripeError:
+    except stripe.StripeError as error:
+        logger.warning(
+            "billing outcome=stripe_request_failed event_type=%s status=%s code=%s",
+            event.type,
+            error.http_status,
+            error.code,
+        )
         raise billing_problem(
             503, "stripe_unavailable", "Stripe notification can be retried"
         ) from None

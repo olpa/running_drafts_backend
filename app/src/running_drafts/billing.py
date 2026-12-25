@@ -14,6 +14,10 @@ from running_drafts.settings import Settings
 DAY_MS = 86_400_000
 
 
+class CheckoutAttemptChanged(DatabaseBusy):
+    """The current Checkout attempt changed while contacting Stripe."""
+
+
 def billing_problem(status: int, code: str, message: str) -> ProblemException:
     return ProblemException(status=status, code=code, title=message, detail=message)
 
@@ -46,7 +50,8 @@ class Billing:
             row = connection.execute(
                 """
                 SELECT b.access_state, b.cancel_at_period_end, b.refund_pending,
-                       b.refunded_invoice_id, b.paid_invoice_id, a.state, a.stripe_subscription_id
+                       b.refunded_invoice_id, b.paid_invoice_id, b.stripe_customer_id,
+                       a.state, a.stripe_subscription_id
                 FROM billing_accounts b
                 LEFT JOIN billing_checkout_attempts a ON a.id = b.current_attempt_id
                 WHERE b.account_id = ?
@@ -55,7 +60,8 @@ class Billing:
             ).fetchone()
         manageable = bool(row and row["stripe_subscription_id"] and row["state"] != "closed")
         return {
-            "canUpgrade": not manageable,
+            "canUpgrade": not manageable
+            and not bool(row and row["access_state"] and not row["stripe_customer_id"]),
             "canManageSubscription": manageable,
             "paymentStatus": (row["access_state"] or "none") if row else "none",
             "cancelAtPeriodEnd": bool(row and row["cancel_at_period_end"]),
@@ -94,6 +100,12 @@ class Billing:
         ).url
 
     def checkout(self, account: UUID) -> str:
+        try:
+            return self._checkout(account)
+        except CheckoutAttemptChanged:
+            return self._checkout(account)
+
+    def _checkout(self, account: UUID) -> str:
         if self.capability(account)["canManageSubscription"]:
             raise billing_problem(409, "subscription_exists", "Manage the existing subscription")
         attempt, customer_id = self.reserve_attempt(account)
@@ -103,18 +115,34 @@ class Billing:
                 options={"idempotency_key": f"billing-customer-{attempt['id']}"},
             )
             with self.connection(write=True) as connection:
-                customer_id = connection.execute(
+                linked = connection.execute(
                     """
                     UPDATE billing_accounts SET stripe_customer_id = COALESCE(stripe_customer_id, ?)
-                    WHERE account_id = ? RETURNING stripe_customer_id
+                    WHERE account_id = ? AND current_attempt_id = ?
+                    RETURNING stripe_customer_id
                     """,
-                    (customer.id, str(account)),
-                ).fetchone()[0]
+                    (customer.id, str(account), attempt["id"]),
+                ).fetchone()
+                if linked is None:
+                    raise CheckoutAttemptChanged
+                customer_id = linked[0]
+        try:
+            return self._checkout_session(account, attempt, customer_id)
+        except stripe.InvalidRequestError as error:
+            missing_customer = (
+                error.code == "resource_missing" and error.param == "customer"
+            ) or error.user_message == f"No such customer: '{customer_id}'"
+            if not missing_customer:
+                raise
+            self.detach_customer(customer_id)
+            raise CheckoutAttemptChanged from None
+
+    def _checkout_session(self, account: UUID, attempt: sqlite3.Row, customer_id: str) -> str:
         if attempt["stripe_session_id"]:
             session = self.stripe.checkout.sessions.retrieve(attempt["stripe_session_id"])
             if session.status == "expired":
                 self.close_open_attempt(attempt["id"])
-                return self.checkout(account)
+                return self._checkout(account)
         else:
             now = clock.utc_milliseconds()
             expires_at = attempt["created_at_ms"] // 1000 + 23 * 3600
@@ -134,7 +162,7 @@ class Billing:
                 )
                 if session is None or session.status == "expired":
                     self.close_open_attempt(attempt["id"])
-                    return self.checkout(account)
+                    return self._checkout(account)
             else:
                 session = self.stripe.checkout.sessions.create(
                     {
@@ -156,6 +184,16 @@ class Billing:
                     "UPDATE billing_checkout_attempts SET stripe_session_id = ? WHERE id = ?",
                     (session.id, attempt["id"]),
                 )
+        with self.connection() as connection:
+            current = connection.execute(
+                """
+                SELECT 1 FROM billing_accounts
+                WHERE account_id = ? AND current_attempt_id = ? AND stripe_customer_id = ?
+                """,
+                (str(account), attempt["id"], customer_id),
+            ).fetchone()
+        if current is None:
+            raise CheckoutAttemptChanged
         if session.status != "open" or not session.url:
             raise billing_problem(409, "checkout_pending", "Checkout has already been submitted")
         return session.url
@@ -169,6 +207,8 @@ class Billing:
             billing = connection.execute(
                 "SELECT * FROM billing_accounts WHERE account_id = ?", (str(account),)
             ).fetchone()
+            if billing["access_state"] and not billing["stripe_customer_id"]:
+                raise billing_problem(409, "plan_already_active", "Pro access is still active")
             attempt = connection.execute(
                 "SELECT * FROM billing_checkout_attempts WHERE id = ?",
                 (billing["current_attempt_id"],),
@@ -202,6 +242,24 @@ class Billing:
                 (attempt["id"], str(account)),
             )
             return attempt, billing["stripe_customer_id"]
+
+    def detach_customer(self, customer_id: str) -> None:
+        with self.connection(write=True) as connection:
+            detached = connection.execute(
+                """
+                UPDATE billing_accounts SET stripe_customer_id = NULL, revision = revision + 1,
+                    cancel_at_period_end = CASE
+                        WHEN paid_until_ms IS NOT NULL AND access_state IS NOT NULL THEN 1
+                        ELSE cancel_at_period_end END
+                WHERE stripe_customer_id = ? RETURNING current_attempt_id
+                """,
+                (customer_id,),
+            ).fetchone()
+            if detached:
+                connection.execute(
+                    "UPDATE billing_checkout_attempts SET state = 'closed' WHERE id = ?",
+                    (detached["current_attempt_id"],),
+                )
 
     def close_open_attempt(self, attempt: str) -> None:
         with self.connection(write=True) as connection:

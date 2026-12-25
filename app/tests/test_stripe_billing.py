@@ -4,6 +4,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from stripe import InvalidRequestError
 
 from running_drafts import clock
 from running_drafts.billing import DAY_MS, Billing, provisional_expiry
@@ -259,3 +260,116 @@ def test_missed_checkout_event_recovers_paid_access_without_provisional_grant(sc
     reconcile.reconcile_due()
     assert local_state(billing, account)["plan"] == "pro"
     assert local_state(billing, account)["access_state"] == "paid"
+
+
+def test_invoice_webhook_retries_after_concurrent_checkout_update(scenario):
+    billing, stripe, account, now = scenario
+    invoice, _ = configure_purchase(scenario)
+    invoice.update(status="paid", amount_paid=2900)
+    reconcile = StripeReconciliation(billing)
+    checkout = event("checkout.session.completed", "cs_pro")
+    paid = event("invoice.paid", "in_pro")
+
+    def retrieve_invoice(_invoice_id):
+        # The invoice webhook's second invoice read happens after it reads the
+        # local revision. The Checkout webhook commits before that read returns.
+        if stripe.invoices.retrieve.call_count == 2:
+            reconcile.event(checkout, now[0])
+        return result(invoice)
+
+    stripe.invoices.retrieve.side_effect = retrieve_invoice
+    reconcile.event(paid, now[0])
+
+    assert local_state(billing, account)["plan"] == "pro"
+    with billing.connection() as connection:
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM billing_events WHERE processed = 1"
+            ).fetchone()[0]
+            == 2
+        )
+
+
+def test_scheduled_cancellation_from_cancel_at_ends_paid_access_without_grace(scenario):
+    billing, _, account, now = scenario
+    invoice, subscription = configure_purchase(scenario)
+    invoice.update(status="paid", amount_paid=2900)
+    reconcile = StripeReconciliation(billing)
+    reconcile.event(event("invoice.paid", "in_pro"), now[0])
+    paid_until = local_state(billing, account)["paid_until_ms"]
+
+    subscription.update(cancel_at_period_end=False, cancel_at=paid_until // 1000)
+    reconcile.event(event("customer.subscription.updated", "sub_pro"), now[0])
+    assert billing.capability(account)["cancelAtPeriodEnd"]
+    assert local_state(billing, account)["plan"] == "pro"
+
+    now[0] = paid_until
+    reconcile.reconcile_due()
+    assert local_state(billing, account)["plan"] == "free"
+
+
+def test_customer_deleted_event_clears_only_the_current_customer_link(scenario):
+    billing, stripe, account, now = scenario
+    configure_purchase(scenario)
+    original_attempt = local_state(billing, account)["current_attempt_id"]
+    reconcile = StripeReconciliation(billing)
+    deleted = event("customer.deleted", "cus_pro")
+    reconcile.event(deleted, now[0])
+
+    assert local_state(billing, account)["stripe_customer_id"] is None
+    with billing.connection() as connection:
+        attempt = connection.execute(
+            "SELECT state, stripe_session_id FROM billing_checkout_attempts WHERE id = ?",
+            (original_attempt,),
+        ).fetchone()
+        assert tuple(attempt) == ("closed", "cs_pro")
+
+    stripe.customers.create.return_value = SimpleNamespace(id="cus_replacement")
+    stripe.checkout.sessions.create.side_effect = None
+    stripe.checkout.sessions.create.return_value = SimpleNamespace(
+        id="cs_replacement", status="open", url="https://checkout.stripe.test/replacement"
+    )
+    billing.checkout(account)
+    reconcile.event(deleted | {"id": "evt_duplicate_customer_deleted"}, now[0])
+    assert local_state(billing, account)["stripe_customer_id"] == "cus_replacement"
+    assert local_state(billing, account)["plan"] == "free"
+
+
+def test_checkout_replaces_deleted_customer_and_reuses_the_new_session(scenario):
+    billing, stripe, account, _ = scenario
+    billing.checkout(account)
+    first_attempt = local_state(billing, account)["current_attempt_id"]
+    billing.close_open_attempt(first_attempt)
+
+    replacement = SimpleNamespace(
+        id="cs_replacement", status="open", url="https://checkout.stripe.test/replacement"
+    )
+    stripe.checkout.sessions.create.side_effect = [
+        InvalidRequestError("No such customer: 'cus_pro'", None, code="resource_missing"),
+        replacement,
+    ]
+    stripe.customers.create.return_value = SimpleNamespace(id="cus_replacement")
+    stripe.checkout.sessions.retrieve.return_value = replacement
+
+    assert billing.checkout(account) == replacement.url
+    assert billing.checkout(account) == replacement.url
+    old_call, new_call = stripe.checkout.sessions.create.call_args_list[-2:]
+    assert old_call.args[0]["customer"] == "cus_pro"
+    assert new_call.args[0]["customer"] == "cus_replacement"
+    assert old_call.kwargs["options"] != new_call.kwargs["options"]
+    assert stripe.checkout.sessions.create.call_count == 3
+    assert stripe.customers.create.call_count == 2
+    assert local_state(billing, account)["plan"] == "free"
+
+
+def test_checkout_preserves_customer_link_for_an_unrelated_missing_resource(scenario):
+    billing, stripe, account, _ = scenario
+    stripe.checkout.sessions.create.side_effect = InvalidRequestError(
+        "No such price", "line_items[0][price]", code="resource_missing"
+    )
+
+    with pytest.raises(InvalidRequestError):
+        billing.checkout(account)
+
+    assert local_state(billing, account)["stripe_customer_id"] == "cus_pro"
+    assert stripe.customers.create.call_count == 1
