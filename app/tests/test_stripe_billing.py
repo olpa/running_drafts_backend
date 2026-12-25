@@ -1,13 +1,15 @@
+from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from stripe import InvalidRequestError
+from stripe import APIConnectionError, InvalidRequestError
 
 from running_drafts import clock
 from running_drafts.billing import DAY_MS, Billing, provisional_expiry
+from running_drafts.database import DatabaseBusy
 from running_drafts.migrations import migrate
 from running_drafts.settings import Settings
 from running_drafts.stripe_reconciliation import StripeReconciliation
@@ -373,3 +375,59 @@ def test_checkout_preserves_customer_link_for_an_unrelated_missing_resource(scen
 
     assert local_state(billing, account)["stripe_customer_id"] == "cus_pro"
     assert stripe.customers.create.call_count == 1
+
+
+def test_stripe_outage_keeps_pro_for_seven_days_after_paid_period(scenario):
+    billing, stripe, account, now = scenario
+    invoice, _ = configure_purchase(scenario)
+    invoice.update(status="paid", amount_paid=2900)
+    reconcile = StripeReconciliation(billing)
+    reconcile.event(event("invoice.paid", "in_pro"), now[0])
+    now[0] = local_state(billing, account)["paid_until_ms"]
+    stripe.subscriptions.retrieve.side_effect = APIConnectionError("fixture outage")
+
+    with pytest.raises(DatabaseBusy):
+        reconcile.reconcile_due()
+    row = local_state(billing, account)
+    assert row["plan"] == "pro"
+    assert row["access_state"] == "grace"
+    assert row["access_until_ms"] == now[0] + 7 * DAY_MS
+
+    now[0] += 7 * DAY_MS
+    with pytest.raises(DatabaseBusy):
+        reconcile.reconcile_due()
+    assert local_state(billing, account)["plan"] == "free"
+
+
+def test_refunding_an_older_invoice_keeps_current_paid_access(scenario):
+    billing, stripe, account, now = scenario
+    invoice, subscription = configure_purchase(scenario)
+    invoice.update(status="paid", amount_paid=2900)
+    reconcile = StripeReconciliation(billing)
+    reconcile.event(event("invoice.paid", "in_pro"), now[0])
+    old_boundary = local_state(billing, account)["paid_until_ms"]
+    now[0] = old_boundary
+    renewed = deepcopy(invoice)
+    renewed["id"] = "in_renewal"
+    renewed["lines"]["data"][0]["period"]["end"] += 365 * DAY_MS // 1000
+    subscription["latest_invoice"] = renewed["id"]
+    invoices = {invoice["id"]: invoice, renewed["id"]: renewed}
+    stripe.invoices.retrieve.side_effect = lambda invoice_id: result(invoices[invoice_id])
+    reconcile.event(event("invoice.paid", renewed["id"]) | {"id": "evt_renewal"}, now[0])
+
+    stripe.charges.retrieve.return_value = result(
+        {"amount_captured": 2900, "payment_intent": "pi_old"}
+    )
+    stripe.invoice_payments.list.return_value.auto_paging_iter.return_value = [
+        result({"invoice": invoice["id"]})
+    ]
+    stripe.refunds.list.return_value.auto_paging_iter.return_value = [
+        SimpleNamespace(status="succeeded", amount=2900)
+    ]
+    reconcile.refund({"id": "re_old", "object": "refund", "charge": "ch_old"})
+
+    row = local_state(billing, account)
+    assert row["plan"] == "pro"
+    assert row["paid_invoice_id"] == renewed["id"]
+    assert row["paid_until_ms"] == old_boundary + 365 * DAY_MS
+    stripe.subscriptions.cancel.assert_not_called()
