@@ -78,10 +78,11 @@ def test_free_usage_and_operator_grants_are_effective(tmp_path: Path) -> None:
     assert usage.plan is Plan.FREE
     assert usage.used_storage_bytes == 0
     assert usage.granted_storage_bytes == 1_000
-    assert usage.storage_warning_bytes == 107_375_182
-    assert usage.storage_limit_bytes == 134_218_728
+    assert usage.storage_warning_bytes == 58_721_256
+    assert usage.storage_limit_bytes == 67_109_864
     assert usage.granted_duration_ms == 2_000
-    assert usage.duration_limit_ms == 3_602_000
+    assert usage.duration_warning_ms == 482_000
+    assert usage.duration_limit_ms == 602_000
 
     with pytest.raises(GrantIdConflict):
         administration.create_grant(
@@ -98,7 +99,7 @@ def test_frame_allowances_charge_once_and_storage_wins(tmp_path: Path) -> None:
     with sqlite3.connect(path) as connection:
         connection.execute(
             "UPDATE users SET stored_audio_bytes = ? WHERE id = ?",
-            (134_217_728 - len(FRAME), str(ACCOUNT_ID)),
+            (67_108_864 - len(FRAME), str(ACCOUNT_ID)),
         )
 
     accepted = storage.accept_audio_frame(
@@ -106,7 +107,7 @@ def test_frame_allowances_charge_once_and_storage_wins(tmp_path: Path) -> None:
         asset_id,
         sequence=0,
         start_ms=0,
-        end_ms=3_600_000,
+        end_ms=600_000,
         media_type="audio/webm;codecs=opus",
         payload=FRAME,
     )
@@ -115,20 +116,20 @@ def test_frame_allowances_charge_once_and_storage_wins(tmp_path: Path) -> None:
         asset_id,
         sequence=0,
         start_ms=0,
-        end_ms=3_600_000,
+        end_ms=600_000,
         media_type="audio/webm;codecs=opus",
         payload=FRAME,
     )
     assert accepted == replayed
-    assert storage.account_usage(ACCOUNT_ID).used_storage_bytes == 134_217_728
+    assert storage.account_usage(ACCOUNT_ID).used_storage_bytes == 67_108_864
 
     with pytest.raises(AudioStorageLimitExceeded):
         storage.accept_audio_frame(
             ACCOUNT_ID,
             asset_id,
             sequence=1,
-            start_ms=3_600_000,
-            end_ms=3_600_001,
+            start_ms=600_000,
+            end_ms=600_001,
             media_type="audio/webm;codecs=opus",
             payload=b"y",
         )
@@ -143,7 +144,7 @@ def test_duration_limit_and_downgrade_grant(tmp_path: Path) -> None:
             asset_id,
             sequence=0,
             start_ms=0,
-            end_ms=3_600_001,
+            end_ms=600_001,
             media_type="audio/webm;codecs=opus",
             payload=b"x",
         )
@@ -158,7 +159,7 @@ def test_duration_limit_and_downgrade_grant(tmp_path: Path) -> None:
     administration.change_plan(ACCOUNT_ID, Plan.FREE)
     usage = storage.account_usage(ACCOUNT_ID)
     assert usage.granted_storage_bytes == 500
-    assert usage.storage_limit_bytes == 134_218_228
+    assert usage.storage_limit_bytes == 67_109_364
     assert len(storage.list_projects(ACCOUNT_ID)) == 1
 
 
@@ -239,7 +240,7 @@ def test_concurrent_assets_race_by_transaction_order_at_storage_limit(tmp_path: 
     with sqlite3.connect(path) as connection:
         connection.execute(
             "UPDATE users SET stored_audio_bytes = ? WHERE id = ?",
-            (134_217_728 - len(FRAME), str(ACCOUNT_ID)),
+            (67_108_864 - len(FRAME), str(ACCOUNT_ID)),
         )
 
     def accept(storage: ProjectStorage, asset_id: UUID) -> str:

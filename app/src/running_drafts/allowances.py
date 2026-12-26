@@ -18,10 +18,10 @@ class PlanPolicy:
 
 PLAN_POLICIES = {
     Plan.FREE: PlanPolicy(
-        storage_warning_bytes=107_374_182,
-        storage_limit_bytes=134_217_728,
-        duration_warning_ms=2_880_000,
-        duration_limit_ms=3_600_000,
+        storage_warning_bytes=58_720_256,
+        storage_limit_bytes=67_108_864,
+        duration_warning_ms=480_000,
+        duration_limit_ms=600_000,
     ),
     Plan.PRO: PlanPolicy(
         storage_warning_bytes=858_993_459,
