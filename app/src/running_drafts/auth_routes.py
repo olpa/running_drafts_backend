@@ -1,6 +1,7 @@
 import logging
 import re
 import secrets
+from contextlib import suppress
 from datetime import UTC, date, datetime
 from typing import Annotated
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -9,6 +10,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse, Response
 from pydantic import StrictBool, field_validator
+from starlette.datastructures import QueryParams
 
 from running_drafts import clock
 from running_drafts.application_sessions import (
@@ -127,6 +129,8 @@ def _safe_return_path(candidate: str | None) -> str:
 def _redirect_uri(request: Request, provider: str, settings: Settings) -> str:
     if provider == "google" and settings.google_redirect_uri:
         return settings.google_redirect_uri
+    if provider == "apple" and settings.apple_redirect_uri:
+        return settings.apple_redirect_uri
     return str(request.url_for("oidc_callback", provider=provider))
 
 
@@ -158,9 +162,7 @@ def _unexpected_error_redirect(
             ("referenceId", reference_id),
         )
     )
-    canonical_return_to = urlunsplit(
-        ("", "", parsed.path, urlencode(query_items), "")
-    )
+    canonical_return_to = urlunsplit(("", "", parsed.path, urlencode(query_items), ""))
     return RedirectResponse(
         _editor_redirect(settings, canonical_return_to),
         status_code=303,
@@ -235,7 +237,7 @@ async def oidc_login(
         settings,
         provider,
         _safe_return_path(return_to),
-        accepted_terms=provider == "google" and accepted_terms,
+        accepted_terms=accepted_terms,
     )
     try:
         location = await adapter.authorization_url(
@@ -277,15 +279,37 @@ async def oidc_login(
         attempt.state,
         max_age=LOGIN_ATTEMPT_LIFETIME_MS // 1_000,
         path="/auth/callback",
-        secure=settings.session_cookie_secure,
+        secure=provider == "apple" or settings.session_cookie_secure,
         httponly=True,
-        samesite="lax",
+        samesite="none" if provider == "apple" else "lax",
     )
     return response
 
 
+@router.post("/auth/callback/apple")
+async def apple_callback(request: Request) -> Response:
+    parameters = QueryParams()
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type == "application/x-www-form-urlencoded":
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 16_384:
+                break
+            body.extend(chunk)
+        else:
+            with suppress(UnicodeError):
+                parameters = QueryParams(body.decode("utf-8"))
+    return await _oidc_callback("apple", request, parameters)
+
+
 @router.get("/auth/callback/{provider}", name="oidc_callback")
 async def oidc_callback(provider: str, request: Request) -> Response:
+    if provider == "apple":
+        return await _oidc_callback(provider, request, QueryParams())
+    return await _oidc_callback(provider, request, request.query_params)
+
+
+async def _oidc_callback(provider: str, request: Request, parameters: QueryParams) -> Response:
     settings = _settings(request)
     adapter = _providers(request).get(provider)
     cookie_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
@@ -299,7 +323,7 @@ async def oidc_callback(provider: str, request: Request) -> Response:
         )
         _clear_state_cookie(response, settings)
         return response
-    states = request.query_params.getlist("state")
+    states = parameters.getlist("state")
     if (
         len(states) != 1
         or cookie_state is None
@@ -315,15 +339,15 @@ async def oidc_callback(provider: str, request: Request) -> Response:
         response = _error_redirect(settings, "authentication_failed")
         _clear_state_cookie(response, settings)
         return response
-    codes = request.query_params.getlist("code")
-    errors = request.query_params.getlist("error")
+    codes = parameters.getlist("code")
+    errors = parameters.getlist("error")
     if not ((len(codes) == 1 and not errors) or (len(errors) == 1 and not codes)):
         response = _error_redirect(settings, "authentication_failed")
         _clear_state_cookie(response, settings)
         return response
     try:
         claims = await adapter.authenticate(
-            callback_parameters=dict(request.query_params),
+            callback_parameters=dict(parameters),
             nonce=attempt.nonce,
             code_verifier=attempt.code_verifier,
             redirect_uri=_redirect_uri(request, provider, settings),

@@ -29,6 +29,7 @@ from running_drafts.auth import SESSION_COOKIE_NAME
 from running_drafts.auth_routes import OAUTH_STATE_COOKIE_NAME
 from running_drafts.migrations import migrate
 from running_drafts.oauth import (
+    AppleOIDCProvider,
     GoogleOIDCProvider,
     OIDCCancelled,
     OIDCInvalidResponse,
@@ -976,3 +977,113 @@ def test_profile_terms_acceptance_unlocks_existing_and_concurrent_sessions(
         assert repeated.json()["termsDate"] == acceptance["termsDate"]
         assert repeated.json()["acceptedAt"] > acceptance["acceptedAt"]
         assert client.get("/api/v1/me").json()["termsAcceptance"] == repeated.json()
+
+
+@pytest.mark.parametrize("accepted_terms", [False, True])
+def test_apple_form_sign_in_reuses_account_and_keeps_google_identity_separate(
+    tmp_path: Path, accepted_terms: bool
+) -> None:
+    apple_redirect_uri = "https://api.test/auth/callback/apple"
+    settings = oidc_settings(
+        migrated_database(tmp_path),
+        apple_client_id="apple-service",
+        apple_client_secret="apple-secret",
+        apple_redirect_uri=apple_redirect_uri,
+        terms_date="2026-12-05",
+    )
+    private_key = RSAKey.import_key(rsa.generate_private_key(public_exponent=65_537, key_size=2048))
+    nonce = ""
+    email = "person@example.test"
+
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/auth/keys":
+            return httpx.Response(200, json={"keys": [private_key.as_dict() | {"kid": "test-key"}]})
+        assert request.url.path == "/auth/token"
+        assert dict(parse_qsl(request.content.decode())) == {
+            "grant_type": "authorization_code",
+            "code": "apple-code",
+            "client_id": "apple-service",
+            "client_secret": "apple-secret",
+            "redirect_uri": apple_redirect_uri,
+        }
+        now = int(time.time())
+        token = _signed_id_token(
+            {
+                "iss": "https://appleid.apple.com",
+                "sub": "subject-1",
+                "aud": "apple-service",
+                "exp": now + 300,
+                "iat": now,
+                "nonce": nonce,
+                "email": email,
+                "email_verified": "true",
+            },
+            private_key,
+        )
+        return httpx.Response(200, json={"id_token": token})
+
+    apple = AppleOIDCProvider(
+        "apple-service", "apple-secret", transport=httpx.MockTransport(provider_response)
+    )
+    app = create_app(settings, provider_registry=ProviderRegistry((FakeGoogleProvider(), apple)))
+    with TestClient(app, base_url="https://api.test") as client:
+
+        def begin_apple() -> str:
+            nonlocal nonce
+            login = client.get(
+                "/auth/login/apple",
+                params={"acceptedTerms": str(accepted_terms).lower()},
+                follow_redirects=False,
+            )
+            assert "Secure" in login.headers["set-cookie"]
+            assert "SameSite=none" in login.headers["set-cookie"]
+            query = parse_qs(urlsplit(login.headers["location"]).query)
+            assert query["scope"] == ["name email"]
+            assert query["response_mode"] == ["form_post"]
+            nonce = query["nonce"][0]
+            return query["state"][0]
+
+        def finish_apple(state: str, **fields: str) -> httpx.Response:
+            return client.post(
+                "/auth/callback/apple",
+                data={"state": state, "code": "apple-code", **fields},
+                headers={"Origin": "https://appleid.apple.com"},
+                follow_redirects=False,
+            )
+
+        def logout() -> None:
+            response = client.post("/auth/logout", headers={"Origin": "https://editor.test"})
+            assert response.status_code == 204
+            assert client.get("/api/v1/me").status_code == 401
+
+        google_login = complete_login(client, begin_login(client))
+        assert google_login.status_code == 303
+        google_id = client.get("/api/v1/me").json()["account"]["id"]
+        logout()
+
+        state = begin_apple()
+        callback = finish_apple(
+            state,
+            user=json.dumps({"name": {"firstName": "Test", "lastName": "Person"}}),
+        )
+        assert callback.headers["location"] == "https://editor.test/projects"
+        _assert_state_cookie_cleared(callback)
+        first = client.get("/api/v1/me").json()
+        assert first["account"]["id"] != google_id
+        assert first["provider"]["id"] == "apple"
+        assert first["profile"]["displayName"] == "Test Person"
+        assert first["profile"]["email"] == email
+        assert (first["termsAcceptance"] is not None) is accepted_terms
+        logout()
+
+        # The consumed state cannot authenticate a second request.
+        assert "authentication_failed" in finish_apple(state).headers["location"]
+
+        email = "relay@privaterelay.appleid.com"
+        callback = finish_apple(begin_apple())
+        assert callback.headers["location"] == "https://editor.test/projects"
+        returning = client.get("/api/v1/me").json()
+        assert returning["account"]["id"] == first["account"]["id"]
+        assert returning["profile"]["displayName"] == "Test Person"
+        assert returning["profile"]["email"] == email
+        logout()

@@ -74,15 +74,20 @@ reload. Rolling back the initial ingress cutover requires an operator decision:
 stop and disable Caddy before relaunching the prior proxy so the two processes
 do not compete for ports 80 and 443.
 
-The health endpoints are public. Browser authentication uses direct Google OIDC
-and server-side Application Sessions. Development and production use separate
-Google registrations and these exact callbacks:
+The health endpoints are public. Browser authentication uses direct OIDC with
+Google and Apple and server-side Application Sessions. Development and
+production use separate provider registrations and credentials.
 
-- `https://drafts-api-dev.handsfree.vc/auth/callback/google`
-- `https://drafts-api.handsfree.vc/auth/callback/google`
+| Provider | Development callback | Production callback |
+| --- | --- | --- |
+| Google | `https://drafts-api-dev.handsfree.vc/auth/callback/google` | `https://drafts-api.handsfree.vc/auth/callback/google` |
+| Apple | `https://drafts-api-dev.handsfree.vc/auth/callback/apple` | `https://drafts-api.handsfree.vc/auth/callback/apple` |
 
-Keep client secrets only in the target `.env.dev` and `.env.prod` files on the
-host; never copy them into the repository or logs. `/health/live` reports
+Keep client secrets in the target `.env.dev` and `.env.prod` files on the host.
+For Apple, follow the [browser authentication setup](../README.md#browser-authentication)
+and recreate the target backend container after replacing the signed client
+secret. Keep the Apple signing key in the operator's secret store. Automatic
+renewal is tracked in [product #86](https://github.com/olpa/running_drafts_product/issues/86). `/health/live` reports
 process health and `/health/ready` additionally requires the explicitly
 migrated SQLite database.
 
