@@ -90,6 +90,7 @@ services:
     profiles: [tools]
     environment:
       <<: *database-environment
+      STRIPE_PRO_PRICE_ID: ${STRIPE_PRO_PRICE_ID:-}
     mem_limit: 128m
     cpus: 0.5
     pids_limit: 64

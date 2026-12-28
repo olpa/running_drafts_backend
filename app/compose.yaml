@@ -69,6 +69,7 @@ services:
       target: db-admin
     environment:
       <<: *database-environment
+      STRIPE_PRO_PRICE_ID: ${STRIPE_PRO_PRICE_ID:-}
     volumes:
       - application-data:/data
 

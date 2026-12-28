@@ -118,6 +118,7 @@ MIGRATIONS = (
     Migration(8, _execute_sql_resource("0008_terms_acceptance.sql")),
     Migration(9, _execute_sql_resource("0009_section_titles.sql")),
     Migration(10, _execute_sql_resource("0010_stripe_billing.sql")),
+    Migration(11, _execute_sql_resource("0011_operator_billing.sql")),
 )
 MIGRATION_HEAD = MIGRATIONS[-1].version
 
