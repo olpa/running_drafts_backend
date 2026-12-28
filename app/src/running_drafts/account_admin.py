@@ -1,5 +1,6 @@
 import sqlite3
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -48,21 +49,57 @@ class AccountAdministration:
         if exists is None:
             raise AccountNotFound
 
-    def find_by_email(self, email: str) -> tuple[UUID, ...]:
+    def find_accounts(self, *, email: str | None = None, name: str | None = None) -> list[dict]:
         with existing_connection(
             self._database_path,
             busy_timeout_ms=self._busy_timeout_ms,
         ) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.create_function(
+                "matches_name",
+                2,
+                lambda value, pattern: (
+                    value is not None
+                    and pattern is not None
+                    and fnmatchcase(value.casefold(), pattern.casefold())
+                ),
+            )
             rows = connection.execute(
                 """
-                SELECT account_id
-                FROM provider_identities
-                WHERE email = ? COLLATE NOCASE
-                ORDER BY account_id
+                SELECT u.id AS accountId, i.display_name AS name, i.email,
+                       i.email_verified AS emailVerified, i.provider, i.issuer,
+                       i.subject AS providerSubject, u.plan, u.suspended_at_ms AS suspendedAtMs,
+                       b.stripe_customer_id AS stripeCustomerId,
+                       a.stripe_subscription_id AS stripeSubscriptionId,
+                       a.state AS checkoutState, b.access_state AS accessState,
+                       b.access_until_ms AS accessUntilMs
+                FROM provider_identities i
+                JOIN users u ON u.id = i.account_id
+                LEFT JOIN billing_accounts b ON b.account_id = u.id
+                LEFT JOIN billing_checkout_attempts a ON a.id = b.current_attempt_id
+                WHERE i.email = :email COLLATE NOCASE
+                   OR (:name IS NOT NULL AND matches_name(i.display_name, :name))
+                ORDER BY u.id
                 """,
-                (email,),
+                {"email": email, "name": name},
             ).fetchall()
-        return tuple(UUID(row[0]) for row in rows)
+
+        accounts = []
+        for row in rows:
+            account = dict(row)
+            account["status"] = "suspended" if row["suspendedAtMs"] is not None else "active"
+            account["billing"] = {
+                field: account.pop(field)
+                for field in (
+                    "stripeCustomerId",
+                    "stripeSubscriptionId",
+                    "checkoutState",
+                    "accessState",
+                    "accessUntilMs",
+                )
+            }
+            accounts.append(account)
+        return accounts
 
     def create_grant(
         self,

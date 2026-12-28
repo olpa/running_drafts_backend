@@ -9,7 +9,7 @@ import stripe
 from running_drafts import clock
 from running_drafts.database import DatabaseBusy, existing_connection, is_busy_error
 from running_drafts.problems import ProblemException
-from running_drafts.settings import Settings
+from running_drafts.settings import DatabaseSettings, Settings
 
 DAY_MS = 86_400_000
 
@@ -22,28 +22,58 @@ def billing_problem(status: int, code: str, message: str) -> ProblemException:
     return ProblemException(status=status, code=code, title=message, detail=message)
 
 
-class Billing:
-    def __init__(self, settings: Settings, client: stripe.StripeClient) -> None:
+@contextmanager
+def billing_connection(
+    settings: DatabaseSettings, *, write: bool = False
+) -> Iterator[sqlite3.Connection]:
+    try:
+        with existing_connection(
+            settings.database_path,
+            busy_timeout_ms=settings.database_busy_timeout_ms,
+        ) as connection:
+            connection.row_factory = sqlite3.Row
+            if write:
+                connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            if write:
+                connection.commit()
+    except sqlite3.OperationalError as error:
+        if is_busy_error(error):
+            raise DatabaseBusy from error
+        raise
+
+
+class StripeBilling:
+    def __init__(self, settings: DatabaseSettings, client: stripe.StripeClient) -> None:
         self.settings = settings
         self.stripe = client.v1
 
-    @contextmanager
-    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        try:
-            with existing_connection(
-                self.settings.database_path,
-                busy_timeout_ms=self.settings.database_busy_timeout_ms,
-            ) as connection:
-                connection.row_factory = sqlite3.Row
-                if write:
-                    connection.execute("BEGIN IMMEDIATE")
-                yield connection
-                if write:
-                    connection.commit()
-        except sqlite3.OperationalError as error:
-            if is_busy_error(error):
-                raise DatabaseBusy from error
-            raise
+    def connection(self, *, write: bool = False):
+        return billing_connection(self.settings, write=write)
+
+    def detach_customer(self, customer_id: str) -> None:
+        with self.connection(write=True) as connection:
+            detached = connection.execute(
+                """
+                UPDATE billing_accounts SET stripe_customer_id = NULL, revision = revision + 1,
+                    cancel_at_period_end = CASE
+                        WHEN paid_until_ms IS NOT NULL AND access_state IS NOT NULL THEN 1
+                        ELSE cancel_at_period_end END
+                WHERE stripe_customer_id = ? RETURNING current_attempt_id
+                """,
+                (customer_id,),
+            ).fetchone()
+            if detached:
+                connection.execute(
+                    "UPDATE billing_checkout_attempts SET state = 'closed' WHERE id = ?",
+                    (detached["current_attempt_id"],),
+                )
+
+
+class Billing(StripeBilling):
+    def __init__(self, settings: Settings, client: stripe.StripeClient) -> None:
+        super().__init__(settings, client)
+        self.settings = settings
 
     def capability(self, account: UUID) -> dict[str, bool | str]:
         with self.connection() as connection:
@@ -242,24 +272,6 @@ class Billing:
                 (attempt["id"], str(account)),
             )
             return attempt, billing["stripe_customer_id"]
-
-    def detach_customer(self, customer_id: str) -> None:
-        with self.connection(write=True) as connection:
-            detached = connection.execute(
-                """
-                UPDATE billing_accounts SET stripe_customer_id = NULL, revision = revision + 1,
-                    cancel_at_period_end = CASE
-                        WHEN paid_until_ms IS NOT NULL AND access_state IS NOT NULL THEN 1
-                        ELSE cancel_at_period_end END
-                WHERE stripe_customer_id = ? RETURNING current_attempt_id
-                """,
-                (customer_id,),
-            ).fetchone()
-            if detached:
-                connection.execute(
-                    "UPDATE billing_checkout_attempts SET state = 'closed' WHERE id = ?",
-                    (detached["current_attempt_id"],),
-                )
 
     def close_open_attempt(self, attempt: str) -> None:
         with self.connection(write=True) as connection:

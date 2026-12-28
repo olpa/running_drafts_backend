@@ -6,7 +6,7 @@ import stripe
 from running_drafts import clock
 from running_drafts.account_admin import AccountAdministration
 from running_drafts.allowances import Plan
-from running_drafts.billing import DAY_MS, Billing, provisional_expiry
+from running_drafts.billing import DAY_MS, StripeBilling, provisional_expiry
 from running_drafts.database import DatabaseBusy
 
 logger = logging.getLogger(__name__)
@@ -24,6 +24,10 @@ SUBSCRIPTION_EVENTS = frozenset({"customer.subscription.updated", "customer.subs
 REFUND_EVENTS = frozenset({"charge.refunded", "refund.created", "refund.updated"})
 
 
+class BillingVerificationError(RuntimeError):
+    """Stripe returned a record that cannot verify this Account's billing state."""
+
+
 class BillingRevisionChanged(DatabaseBusy):
     """Another delivery changed billing state while Stripe was being read."""
 
@@ -38,7 +42,7 @@ def invoice_subscription(invoice: dict) -> str | None:
 
 
 class StripeReconciliation:
-    def __init__(self, billing: Billing) -> None:
+    def __init__(self, billing: StripeBilling) -> None:
         self.billing = billing
         self.stripe = billing.stripe
 
@@ -121,6 +125,36 @@ class StripeReconciliation:
                 checkout_failure=checkout_failure,
             )
 
+    def reconcile_account(self, account: UUID, attempt_id: str, subscription_id: str) -> Plan:
+        try:
+            plan = self.subscription(subscription_id, operator_target=(str(account), attempt_id))
+        except DatabaseBusy as error:
+            raise RuntimeError("Billing data was busy or changed during reconciliation") from error
+
+        assert plan is not None
+        return plan
+
+    @staticmethod
+    def _subscription_attempt(connection, subscription: dict):
+        return connection.execute(
+            """
+            SELECT b.*, a.id AS attempt_id, a.price_id, a.state, a.verified_terms_at_ms,
+                   a.stripe_session_id, a.stripe_subscription_id, a.operator_repaired
+            FROM billing_accounts b
+            JOIN billing_checkout_attempts a ON a.id = b.current_attempt_id
+            WHERE (a.operator_repaired = 1 AND a.stripe_subscription_id = ?)
+               OR (a.operator_repaired = 0 AND a.id = ?)
+            ORDER BY a.operator_repaired DESC LIMIT 1
+            """,
+            (subscription["id"], (subscription.get("metadata") or {}).get("billing_attempt_id")),
+        ).fetchone()
+
+    @staticmethod
+    def _verification_failure(operator_target, outcome: str, explanation: str) -> None:
+        if operator_target:
+            raise BillingVerificationError(explanation)
+        logger.warning("billing outcome=%s", outcome)
+
     def subscription(
         self,
         subscription_id: str | None,
@@ -129,19 +163,20 @@ class StripeReconciliation:
         first_received: int | None = None,
         checkout_failure: bool = False,
         notification_invoice: dict | None = None,
-    ) -> None:
+        operator_target: tuple[str, str] | None = None,
+    ) -> Plan | None:
         if not subscription_id:
             return
         for attempt in range(3):
             try:
-                self._reconcile_subscription(
+                return self._reconcile_subscription(
                     subscription_id,
                     session=session,
                     first_received=first_received,
                     checkout_failure=checkout_failure,
                     notification_invoice=notification_invoice,
+                    operator_target=operator_target,
                 )
-                return
             except BillingRevisionChanged:
                 if attempt == 2:
                     logger.warning("billing outcome=concurrent_update_retry_exhausted")
@@ -155,29 +190,51 @@ class StripeReconciliation:
         first_received: int | None,
         checkout_failure: bool,
         notification_invoice: dict | None,
-    ) -> None:
-        subscription = self.stripe.subscriptions.retrieve(subscription_id).to_dict()
-        attempt_id = (subscription.get("metadata") or {}).get("billing_attempt_id")
-        if not attempt_id:
-            logger.info("billing outcome=unmapped_subscription")
-            return
-        with self.billing.connection() as connection:
-            row = connection.execute(
-                """
-                SELECT b.*, a.id AS attempt_id, a.price_id, a.state, a.verified_terms_at_ms,
-                       a.stripe_session_id, a.stripe_subscription_id
-                FROM billing_accounts b
-                JOIN billing_checkout_attempts a ON a.id = b.current_attempt_id
-                WHERE a.id = ?
-                """,
-                (attempt_id,),
-            ).fetchone()
-        if row is None:
-            logger.info("billing outcome=inactive_attempt")
-            return
+        operator_target: tuple[str, str] | None,
+    ) -> Plan | None:
+        if operator_target:
+            with self.billing.connection() as connection:
+                row = connection.execute(
+                    """
+                    SELECT b.*, a.id AS attempt_id, a.price_id, a.state, a.verified_terms_at_ms,
+                           a.stripe_session_id, a.stripe_subscription_id, a.operator_repaired
+                    FROM billing_accounts b
+                    JOIN billing_checkout_attempts a ON a.id = b.current_attempt_id
+                    WHERE b.account_id = ? AND a.id = ? AND a.stripe_subscription_id = ?
+                    """,
+                    (*operator_target, subscription_id),
+                ).fetchone()
+            if row is None:
+                raise BillingVerificationError(
+                    "The saved Stripe link changed during reconciliation"
+                )
+        else:
+            subscription = self.stripe.subscriptions.retrieve(subscription_id).to_dict()
+            with self.billing.connection() as connection:
+                row = self._subscription_attempt(connection, subscription)
+            if row is None:
+                logger.info("billing outcome=inactive_attempt")
+                return
+
+        attempt_id = row["attempt_id"]
         # Read Stripe after observing the local revision. The write below
         # retries if another delivery changes billing state in the meantime.
         subscription = self.stripe.subscriptions.retrieve(subscription_id).to_dict()
+        if subscription.get("id") != subscription_id:
+            self._verification_failure(
+                operator_target, "identity_mismatch", "Stripe returned a different Subscription ID"
+            )
+            return
+        if (
+            not row["operator_repaired"]
+            and (subscription.get("metadata") or {}).get("billing_attempt_id") != attempt_id
+        ):
+            self._verification_failure(
+                operator_target,
+                "identity_mismatch",
+                "The Stripe Subscription does not identify this Account's current Checkout attempt",
+            )
+            return
         if (
             row["stripe_customer_id"] != stripe_id(subscription.get("customer"))
             or row["stripe_subscription_id"] not in (None, subscription_id)
@@ -190,9 +247,13 @@ class StripeReconciliation:
                 )
             )
         ):
-            logger.warning("billing outcome=identity_mismatch")
+            self._verification_failure(
+                operator_target,
+                "identity_mismatch",
+                "The Stripe Customer or Subscription does not match the saved billing link",
+            )
             return
-        if not row["verified_terms_at_ms"] and not session:
+        if not row["operator_repaired"] and not row["verified_terms_at_ms"] and not session:
             if row["stripe_session_id"]:
                 candidate = self.stripe.checkout.sessions.retrieve(
                     row["stripe_session_id"]
@@ -206,14 +267,27 @@ class StripeReconciliation:
                 ):
                     session = candidate
             if not session:
+                self._verification_failure(
+                    operator_target,
+                    "unverified_terms",
+                    "Paid terms acceptance could not be verified",
+                )
                 return
 
-        items = subscription["items"]["data"]
-        if len(items) != 1 or stripe_id(items[0]["price"]) != row["price_id"]:
-            logger.warning("billing outcome=unknown_price")
+        items = (subscription.get("items") or {}).get("data") or []
+        if len(items) != 1 or stripe_id(items[0].get("price")) != row["price_id"]:
+            self._verification_failure(
+                operator_target,
+                "unknown_price",
+                "The Stripe Subscription does not contain the expected Running Drafts Pro Price",
+            )
             return
         latest_id = stripe_id(subscription.get("latest_invoice"))
         latest = self.stripe.invoices.retrieve(latest_id).to_dict() if latest_id else {}
+        if operator_target and latest_id and invoice_subscription(latest) != subscription_id:
+            raise BillingVerificationError(
+                "The Stripe invoice does not belong to the saved subscription"
+            )
         invoice = latest
         if notification_invoice and not self.paid_until(latest, row["price_id"]):
             invoice = notification_invoice
@@ -224,7 +298,12 @@ class StripeReconciliation:
         access = row["access_state"]
         expires = row["access_until_ms"]
         state = row["state"]
-        status = subscription["status"]
+        status = subscription.get("status")
+        if not status:
+            self._verification_failure(
+                operator_target, "missing_status", "The Stripe Subscription has no status"
+            )
+            return
         cancellation = subscription.get("cancellation_details") or {}
         ends_at_period = bool(
             subscription.get("cancel_at_period_end")
@@ -293,11 +372,13 @@ class StripeReconciliation:
                     state,
                     session["id"] if session else None,
                     subscription_id,
-                    first_received if first_received is not None else now,
+                    None
+                    if row["operator_repaired"]
+                    else (first_received if first_received is not None else now),
                     attempt_id,
                 ),
             )
-            self.apply_plan(connection, row["account_id"], access)
+            return self.apply_plan(connection, row["account_id"], access)
 
     def is_processing(self, invoice: dict) -> bool:
         if not invoice or invoice.get("status") != "open":
@@ -349,9 +430,6 @@ class StripeReconciliation:
             if not subscription_id:
                 continue
             subscription = self.stripe.subscriptions.retrieve(subscription_id).to_dict()
-            attempt_id = (subscription.get("metadata") or {}).get("billing_attempt_id")
-            if not attempt_id:
-                continue
             latest = stripe_id(subscription.get("latest_invoice"))
             newest = (
                 self.stripe.invoices.retrieve(latest).to_dict()
@@ -360,21 +438,14 @@ class StripeReconciliation:
             )
             fully_refunded = succeeded >= max(charge["amount_captured"], invoice["amount_paid"])
             with self.billing.connection(write=True) as connection:
-                row = connection.execute(
-                    """
-                    SELECT b.*, a.price_id, a.stripe_subscription_id
-                    FROM billing_accounts b
-                    JOIN billing_checkout_attempts a ON a.id = b.current_attempt_id
-                    WHERE a.id = ?
-                    """,
-                    (attempt_id,),
-                ).fetchone()
+                row = self._subscription_attempt(connection, subscription)
                 if (
                     not row
                     or row["stripe_customer_id"] != stripe_id(subscription.get("customer"))
                     or row["stripe_subscription_id"] not in (None, subscription_id)
                 ):
                     continue
+                attempt_id = row["attempt_id"]
                 paid_until = self.paid_until(invoice, row["price_id"])
                 is_current = row["paid_invoice_id"] == invoice_id or (
                     stripe_id(subscription.get("latest_invoice")) == invoice_id
@@ -435,7 +506,7 @@ class StripeReconciliation:
                     )
 
     @staticmethod
-    def apply_plan(connection, account_id: str, access: str | None) -> None:
+    def apply_plan(connection, account_id: str, access: str | None) -> Plan:
         desired = Plan.PRO if access else Plan.FREE
         current = connection.execute(
             "SELECT plan FROM users WHERE id = ?", (account_id,)
@@ -443,6 +514,7 @@ class StripeReconciliation:
         if current[0] != desired.value:
             outcome = AccountAdministration.apply_plan(connection, UUID(account_id), desired)
             logger.info("billing transition from=%s to=%s", outcome.before, outcome.after)
+        return desired
 
     def reconcile_due(self, *, lead_ms: int = DAY_MS) -> None:
         now = clock.utc_milliseconds()

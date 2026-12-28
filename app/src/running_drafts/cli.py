@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, is_dataclass
 from uuid import UUID, uuid4
 
+import stripe
 import uvicorn
 from pydantic import ValidationError
 
@@ -14,7 +15,10 @@ from running_drafts.account_admin import (
     AccountNotFound,
     GrantIdConflict,
 )
+from running_drafts.allowances import Plan
 from running_drafts.api import create_app
+from running_drafts.billing import StripeBilling
+from running_drafts.billing_admin import BillingAdministration, BillingAdminSettings
 from running_drafts.billing_api import create_billing
 from running_drafts.database import DatabaseBusy
 from running_drafts.maintenance import MaintenanceError, incremental_vacuum
@@ -32,8 +36,47 @@ def build_parser() -> argparse.ArgumentParser:
     vacuum.add_argument("--pages", type=int, default=1_000)
     commands.add_parser("serve")
     commands.add_parser("reconcile-billing")
+    billing_commands = {
+        "billing-inspect": "Print the Account's locally stored billing state.",
+        "billing-reconcile": "Check the saved subscription in Stripe and apply the resulting Plan.",
+        "billing-link": "Set or replace the local Stripe link without changing the Plan.",
+        "billing-unlink": "Remove the local link and preserve the Plan and Stripe renewal.",
+        "billing-set-plan": "Set the Plan on an Account with no Stripe link.",
+    }
+    for name, description in billing_commands.items():
+        command = commands.add_parser(name, help=description, description=description)
+        command.add_argument(
+            "--account-id",
+            type=UUID,
+            required=True,
+            help="Running Drafts Account UUID from account-find",
+        )
+        if name in {"billing-link", "billing-unlink", "billing-set-plan"}:
+            command.add_argument(
+                "--reason", type=_reason, required=True, help="Reason recorded in the operator log"
+            )
+        if name == "billing-link":
+            command.add_argument(
+                "--customer-id",
+                type=_stripe_identifier("cus_"),
+                required=True,
+                help="Stripe Customer ID (cus_…) from Customer details in the Stripe Dashboard",
+            )
+            command.add_argument(
+                "--subscription-id",
+                type=_stripe_identifier("sub_"),
+                required=True,
+                help="Stripe Subscription ID (sub_…) from Billing → Subscriptions in Stripe",
+            )
+        if name == "billing-set-plan":
+            command.add_argument("--plan", type=Plan, choices=list(Plan), required=True)
     find = commands.add_parser("account-find")
-    find.add_argument("--email", required=True)
+    find.add_argument("--json", action="store_true", help="Print detailed Account records as JSON")
+    lookup = find.add_mutually_exclusive_group(required=True)
+    lookup.add_argument("--email", help="Exact email, ignoring case")
+    lookup.add_argument(
+        "--name", help="Display name, ignoring case. Quote wildcards, such as 'fixture*'."
+    )
     for name in ("allowance-grant-create", "allowance-grant-patch"):
         grant = commands.add_parser(name)
         grant.add_argument("--account-id", type=UUID, required=True)
@@ -57,6 +100,28 @@ def build_parser() -> argparse.ArgumentParser:
         account.add_argument("--account-id", type=UUID, required=True)
         account.add_argument("--reason", required=True)
     return parser
+
+
+def _stripe_identifier(prefix: str):
+    def parse(value: str) -> str:
+        suffix = value.removeprefix(prefix)
+        if (
+            suffix == value
+            or not suffix
+            or not all(
+                symbol.isascii() and (symbol.isalnum() or symbol == "_") for symbol in suffix
+            )
+        ):
+            raise argparse.ArgumentTypeError(f"expected a Stripe ID starting with {prefix}")
+        return value
+
+    return parse
+
+
+def _reason(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("reason must be nonempty")
+    return value
 
 
 def _nonnegative_int(value: str) -> int:
@@ -98,6 +163,50 @@ def _write_admin_result(operation: str, account_id: UUID, reason: str, result: o
     )
 
 
+def _run_billing_admin(arguments: argparse.Namespace) -> int:
+    settings = BillingAdminSettings()
+    administration = BillingAdministration(settings)
+    account = arguments.account_id
+    if arguments.command == "billing-inspect":
+        write_event("billing_inspected", accountId=str(account), **administration.inspect(account))
+        return 0
+    if arguments.command == "billing-reconcile":
+        target = administration.reconciliation_target(account)
+        if target is None:
+            write_event("billing_reconciled", accountId=str(account), outcome="no_stripe_link")
+            return 0
+        if settings.stripe_secret_key is None:
+            raise RuntimeError("STRIPE_SECRET_KEY is required to reconcile a linked Account")
+        client = stripe.StripeClient(
+            settings.stripe_secret_key.get_secret_value(), max_network_retries=2
+        )
+        try:
+            plan = StripeReconciliation(StripeBilling(settings, client)).reconcile_account(
+                account, *target
+            )
+        except stripe.StripeError as error:
+            code = error.code or type(error).__name__
+            request = f", request {error.request_id}" if error.request_id else ""
+            raise RuntimeError(
+                f"Stripe could not verify the subscription ({code}{request})"
+            ) from None
+        write_event(
+            "billing_reconciled",
+            accountId=str(account),
+            outcome="reconciled",
+            plan=plan.value,
+        )
+        return 0
+    if arguments.command == "billing-link":
+        result = administration.attach(account, arguments.customer_id, arguments.subscription_id)
+    elif arguments.command == "billing-unlink":
+        result = administration.detach(account)
+    else:
+        result = administration.set_plan(account, arguments.plan)
+    _write_admin_result(arguments.command, account, arguments.reason, result)
+    return 0
+
+
 def run(argv: Sequence[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv)
     try:
@@ -124,6 +233,8 @@ def run(argv: Sequence[str] | None = None) -> int:
                 raise RuntimeError("Some billing Accounts need a reconciliation retry") from None
             write_event("billing_reconciliation_completed")
             return 0
+        if arguments.command.startswith("billing-"):
+            return _run_billing_admin(arguments)
         if arguments.command == "serve":
             settings = Settings()
             uvicorn.run(
@@ -137,10 +248,20 @@ def run(argv: Sequence[str] | None = None) -> int:
         settings = DatabaseSettings()
         administration = _admin(settings)
         if arguments.command == "account-find":
+            accounts = administration.find_accounts(email=arguments.email, name=arguments.name)
+            if not arguments.json:
+                for account in accounts:
+                    print(f"{account['accountId']}\t{account['email'] or ''}")
+                return 0
             write_event(
                 "accounts_found",
-                email=arguments.email,
-                accountIds=[str(value) for value in administration.find_by_email(arguments.email)],
+                **(
+                    {"email": arguments.email}
+                    if arguments.email is not None
+                    else {"name": arguments.name}
+                ),
+                accountIds=[account["accountId"] for account in accounts],
+                accounts=accounts,
             )
             return 0
         if arguments.command == "allowance-grant-create":
@@ -183,19 +304,19 @@ def run(argv: Sequence[str] | None = None) -> int:
         MaintenanceError,
         MigrationError,
         AccountNotFound,
+        DatabaseBusy,
         GrantIdConflict,
         RuntimeError,
         ValidationError,
         OSError,
         sqlite3.Error,
     ) as error:
-        print(
-            json.dumps(
-                {"event": "command_failed", "error": str(error)},
-                separators=(",", ":"),
-            ),
-            file=sys.stderr,
-        )
+        failure = {"event": "command_failed", "error": str(error) or type(error).__name__}
+        if arguments.command.startswith("billing-"):
+            failure.update(operation=arguments.command, accountId=str(arguments.account_id))
+            if hasattr(arguments, "reason"):
+                failure["reason"] = arguments.reason
+        print(json.dumps(failure, separators=(",", ":")), file=sys.stderr)
         return 1
     raise AssertionError(f"unhandled command: {arguments.command}")
 

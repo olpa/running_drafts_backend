@@ -192,6 +192,35 @@ suspend/reinstate commands. Mutations require an explicit Account UUID and
 reason and emit a structured success event. Suspension deletes existing
 Application Sessions without deleting Account data.
 
+Use `account-find --email person@example.com` for an exact case-insensitive
+email match, or `account-find --name 'fixture*'` for a case-insensitive display
+name search. Quote name patterns so the shell leaves wildcards intact. The
+default output is one tab-separated UUID and email per match. Use `--json`
+for provider identity, status, Plan, and billing details.
+
+### Operator billing recovery
+
+Use these commands with an explicit `--account-id UUID`. Add `--help` to a
+command for its inputs.
+
+| Command | Effect |
+| --- | --- |
+| `billing-inspect` | Prints the saved Plan, billing account, and Checkout attempts. Check service logs for webhook failures. |
+| `billing-link --customer-id cus_… --subscription-id sub_… --reason …` | Saves or replaces the Stripe link using the configured Pro Price. The current Plan stays in place. |
+| `billing-unlink --reason …` | Detaches the local Stripe link. The current Plan and Stripe renewal schedule stay in place. |
+| `billing-set-plan --plan pro\|free --reason …` | Sets the Plan for an unlinked Account. Pro-to-Free uses the usual Downgrade Grant. |
+| `billing-reconcile` | Checks the saved subscription in Stripe and applies the webhook transition rules. |
+
+Link repair requires `STRIPE_PRO_PRICE_ID`. Copy the Customer and Subscription
+IDs from Stripe after confirming the payment belongs to the intended Account.
+Run Reconcile separately after repairing the link. It reports `no_stripe_link`
+when the Account has no link and exits nonzero with an explanation if Stripe
+fails or the record cannot be verified.
+
+Only Reconcile needs the Stripe credential. To pass an exported key to the
+one-shot container, run
+`docker compose run --rm -e STRIPE_SECRET_KEY db-admin billing-reconcile --account-id UUID`.
+
 ## Unfinished Audio Assets
 
 An unsealed Audio Asset is durable unfinished audio, not proof that browser

@@ -431,3 +431,117 @@ def test_refunding_an_older_invoice_keeps_current_paid_access(scenario):
     assert row["paid_invoice_id"] == renewed["id"]
     assert row["paid_until_ms"] == old_boundary + 365 * DAY_MS
     stripe.subscriptions.cancel.assert_not_called()
+
+
+def test_operator_recovers_missing_link_and_reuses_it_for_webhooks(scenario, monkeypatch, capsys):
+    from running_drafts import cli
+
+    billing, stripe, account, now = scenario
+    invoice, subscription = configure_purchase(scenario)
+    original_attempt = subscription["metadata"]["billing_attempt_id"]
+    with billing.connection(write=True) as connection:
+        connection.execute("DELETE FROM billing_accounts WHERE account_id = ?", (str(account),))
+    stripe.reset_mock()
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("DATABASE_PATH", str(billing.settings.database_path))
+    monkeypatch.setenv("STRIPE_PRO_PRICE_ID", "price_pro")
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+
+    def run(command, *args):
+        return cli.run([command, "--account-id", str(account), *args])
+
+    assert run("billing-reconcile") == 0
+    assert "no_stripe_link" in capsys.readouterr().out
+    assert (
+        run(
+            "billing-link",
+            "--customer-id",
+            "cus_pro",
+            "--subscription-id",
+            "sub_pro",
+            "--reason",
+            "verified purchase",
+        )
+        == 0
+    )
+    assert '"reason":"verified purchase"' in capsys.readouterr().out
+    assert local_state(billing, account)["plan"] == "free"
+    assert not stripe.mock_calls
+
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_fixture")
+    monkeypatch.setattr(
+        cli.stripe, "StripeClient", lambda *args, **kwargs: SimpleNamespace(v1=stripe)
+    )
+    stripe.subscriptions.retrieve.side_effect = APIConnectionError("offline")
+    assert run("billing-reconcile") == 1
+    assert "APIConnectionError" in capsys.readouterr().err
+    assert local_state(billing, account)["plan"] == "free"
+    stripe.subscriptions.retrieve.side_effect = None
+    stripe.subscriptions.retrieve.return_value = result(subscription | {"customer": "cus_wrong"})
+    assert run("billing-reconcile") == 1
+    assert "does not match" in capsys.readouterr().err
+    assert local_state(billing, account)["plan"] == "free"
+
+    stripe.subscriptions.retrieve.return_value = result(subscription)
+    stripe.invoices.retrieve.return_value = result(
+        invoice | {"status": "paid", "amount_paid": 2900}
+    )
+    assert run("billing-reconcile") == 0
+    assert '"plan":"pro"' in capsys.readouterr().out
+    assert local_state(billing, account)["plan"] == "pro"
+    stripe.checkout.sessions.retrieve.assert_not_called()
+    assert run("billing-inspect") == 0
+    inspection = capsys.readouterr().out
+    assert '"operator_repaired":1' in inspection
+    assert '"verified_terms_at_ms":null' in inspection
+    assert original_attempt not in inspection
+
+    now[0] += 366 * DAY_MS
+    stripe.subscriptions.retrieve.return_value = result(
+        subscription | {"status": "canceled", "cancel_at_period_end": True}
+    )
+    StripeReconciliation(billing).event(event("customer.subscription.deleted", "sub_pro"), now[0])
+    assert local_state(billing, account)["plan"] == "free"
+
+
+def test_operator_link_conflict_and_manual_downgrade_are_local(scenario):
+    from running_drafts.allowances import Plan
+    from running_drafts.billing_admin import BillingAdministration, BillingAdminSettings
+
+    billing, stripe, account, _ = scenario
+    other = uuid4()
+    with billing.connection(write=True) as connection:
+        connection.execute("INSERT INTO users (id, created_at_ms) VALUES (?, 0)", (str(other),))
+        connection.execute(
+            "UPDATE users SET stored_audio_bytes = 321 WHERE id = ?", (str(account),)
+        )
+    admin = BillingAdministration(
+        BillingAdminSettings(
+            app_env="test",
+            database_path=billing.settings.database_path,
+            stripe_pro_price_id="price_pro",
+        )
+    )
+    admin.set_plan(account, Plan.PRO)
+    admin.attach(account, "cus_pro", "sub_pro")
+    with pytest.raises(RuntimeError, match=str(account)):
+        admin.attach(other, "cus_other", "sub_pro")
+    with pytest.raises(RuntimeError, match="Detach"):
+        admin.set_plan(account, Plan.FREE)
+
+    admin.detach(account)
+    assert admin.inspect(account)["plan"] == "pro"
+    assert admin.reconciliation_target(account) is None
+    assert admin.attach(other, "cus_pro", "sub_pro").after["stripe_subscription_id"] == "sub_pro"
+    admin.set_plan(account, Plan.FREE)
+    assert admin.inspect(account)["plan"] == "free"
+    with billing.connection() as connection:
+        assert (
+            connection.execute(
+                "SELECT stored_bytes FROM allowance_grants "
+                "WHERE account_id = ? AND kind = 'downgrade'",
+                (str(account),),
+            ).fetchone()[0]
+            == 321
+        )
+    assert not stripe.mock_calls
