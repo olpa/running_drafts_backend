@@ -26,6 +26,7 @@ from running_drafts.migrations import MigrationError, migrate
 from running_drafts.settings import DatabaseSettings, Settings
 from running_drafts.stripe_reconciliation import StripeReconciliation
 from running_drafts.structured_logging import LOGGING_CONFIG, write_event
+from running_drafts.support import add_support_commands, run_support_command
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -35,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     vacuum = commands.add_parser("incremental-vacuum")
     vacuum.add_argument("--pages", type=int, default=1_000)
     commands.add_parser("serve")
+    add_support_commands(commands)
     commands.add_parser("reconcile-billing")
     billing_commands = {
         "billing-inspect": "Print the Account's locally stored billing state.",
@@ -210,6 +212,8 @@ def _run_billing_admin(arguments: argparse.Namespace) -> int:
 def run(argv: Sequence[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv)
     try:
+        if arguments.command == "support":
+            return run_support_command(arguments)
         if arguments.command == "migrate":
             version = migrate(DatabaseSettings())
             write_event("database_migrated", schema_version=version)

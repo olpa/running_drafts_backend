@@ -1,0 +1,11 @@
+**
+!app/
+!app/pyproject.toml
+!app/uv.lock
+!app/src/
+!app/src/**
+!cron-ops/
+!cron-ops/crontab
+!cron-ops/tasks/
+!cron-ops/tasks/**
+**/__pycache__/

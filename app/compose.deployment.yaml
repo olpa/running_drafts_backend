@@ -95,3 +95,29 @@ services:
     cpus: 0.5
     pids_limit: 64
     restart: "no"
+
+  cron-ops:
+    profiles: [cron-ops]
+    image: running-drafts-cron-ops:${CRON_OPS_IMAGE_TAG:-unconfigured}
+    init: true
+    read_only: true
+    network_mode: none
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      TZ: UTC
+      SUPPORT_DATABASE_PATH: /data/support.sqlite3
+    volumes:
+      - type: bind
+        source: ${DATA_DIRECTORY:?DATA_DIRECTORY is required}/support
+        target: /data
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
