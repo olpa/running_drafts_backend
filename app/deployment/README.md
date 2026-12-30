@@ -136,3 +136,48 @@ returns `401 authentication_required`.
 Sign in again and verify the same Account and draft return. Record only target,
 timestamp, provider, result, and any safe correlation ID—never credentials,
 authorization codes, tokens, cookies, subjects, emails, or raw claims.
+
+## Recurring support checks
+
+The optional `cron-ops` service runs the no-op check daily at 02:00 UTC. A
+missed run waits for the next scheduled time. The service uses a separate
+image and only mounts the target's support database directory. Add task
+modules under `cron-ops/tasks/`. Each module defines `run()` and returns an
+iterable of findings. Add the task's schedule to `cron-ops/crontab`; manual
+sandbox runs use the same task modules.
+
+Use an isolated local container for implementation verification. Starting,
+recreating, or enabling the service in shared development or production
+requires explicit operator authorization for that environment. After
+authorization, verify shared development before production.
+
+Build the tagged image from the repository root:
+
+```sh
+make -C cron-ops image CRON_OPS_IMAGE_TAG=0.1.0
+```
+
+The cron-ops start scripts live in `/rnotes/RUNNING_DRAFTS_BACKEND`. In the
+target's existing env file, set `CRON_OPS_IMAGE_TAG` to the built tag. Create
+`$DATA_DIRECTORY/support` with mode `0700` and ownership for container UID and
+GID 1000. From any working directory, start the authorized target:
+
+```sh
+/rnotes/RUNNING_DRAFTS_BACKEND/start-cron-ops-dev.sh
+# For an authorized production rollout, use start-cron-ops-prod.sh.
+```
+
+To verify a manual run and view the logs, use the same deployment helper:
+
+```sh
+(
+  . /rnotes/RUNNING_DRAFTS_BACKEND/common.sh
+  select_target dev
+  compose exec -T cron-ops running-drafts support run noop
+  compose exec -T cron-ops running-drafts support list
+  compose logs cron-ops
+)
+```
+
+The scheduler and manual runs write the same per-check markers in
+`support.sqlite3`. Scheduled execution history is kept in the service logs.

@@ -118,6 +118,27 @@ subscriptions after a confirmed full refund when necessary.
   application database. Periodic execution is tracked in
   [backend #52](https://github.com/olpa/running_drafts_backend/issues/52).
 
+## Manual support checks in a sandbox
+
+Run these commands from `app/` in the backend checkout used by the local
+sandbox. The sandbox manager initializes the support database and reports its
+path as `supportDatabasePath` in the create and inspect output.
+
+```sh
+export SUPPORT_DATABASE_PATH=/path/from/supportDatabasePath
+uv run running-drafts support run noop
+sqlite3 -readonly -header -column "$SUPPORT_DATABASE_PATH" 'SELECT * FROM latest_runs;'
+uv run running-drafts support list
+uv run running-drafts support list --status all
+uv run running-drafts support close 1 --comment "Reviewed"
+uv run running-drafts support reopen 1
+```
+
+Listing defaults to open tickets. Use an ID returned by `list` for `close` or
+`reopen`. Both preserve the operator comment unless `--comment` is supplied.
+The no-op task lives in `cron-ops/tasks/noop.py`. It records a successful run
+and produces zero tickets. Stopping the sandbox removes its support database.
+
 ## Online fixture control
 
 The optional test-control API is available in any environment only when both
